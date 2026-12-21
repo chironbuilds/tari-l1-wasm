@@ -1939,6 +1939,24 @@ pub fn vault_audit_open(policy_record: &str, audit_secret_hex: &str, output_json
     })
 }
 
+/// First step of an audit scan: reads an output from the three fields the chain scan returns
+/// (commitment, encrypted data, sender offset key, all hex). Returns the amount in micro-units as a
+/// string, or `null` if the output was not built for this audit secret. The caller must confirm
+/// every hit against the full output with `vaultAuditOpen`, which also checks the vault script.
+#[wasm_bindgen(js_name = vaultAuditProbe)]
+pub fn vault_audit_probe(audit_secret_hex: &str, commitment_hex: &str, encrypted_data_hex: &str, sender_offset_hex: &str) -> Result<String, String> {
+    let secret = PrivateKey::from_hex(audit_secret_hex).map_err(|_| "invalid audit secret".to_string())?;
+    let commitment = tari_common_types::types::CompressedCommitment::from_hex(commitment_hex).map_err(|_| "invalid commitment".to_string())?;
+    let data = hex_bytes(encrypted_data_hex)
+        .and_then(|b| tari_transaction_components::transaction_components::EncryptedData::from_bytes(&b).ok())
+        .ok_or_else(|| "invalid encrypted data".to_string())?;
+    let offset = CompressedPublicKey::from_hex(sender_offset_hex).map_err(|_| "invalid sender offset".to_string())?;
+    Ok(match crate::vault::VaultPolicy::audit_read(&secret, &commitment, &data, &offset) {
+        Some((value, _)) => value.to_string(),
+        None => "null".to_string(),
+    })
+}
+
 /// Checks a signature made with `signVaultMember` against an address.
 #[wasm_bindgen(js_name = verifyVaultMember)]
 pub fn verify_vault_member(
@@ -1987,4 +2005,14 @@ pub fn vault_wrap_secret(address: &str, context: &str) -> Result<String, JsValue
         "sharedHex": vault_wrap_key(&(&recipient * &ephemeral), context),
     })
     .to_string())
+}
+
+/// The consensus bytes (hex) of a policy's vault script, so a chain scan can tell a vault output
+/// from any other output by comparing the script of the full output it fetched.
+#[wasm_bindgen(js_name = vaultScriptHex)]
+pub fn vault_script_hex(policy_record: &str) -> Result<String, String> {
+    use tari_utilities::ByteArray as _;
+    let policy = crate::vault::wasm::parse_policy_record(policy_record)?;
+    let script = policy.script().map_err(|e| format!("policy script: {e}"))?;
+    Ok(tari_utilities::hex::to_hex(&script.to_bytes()))
 }

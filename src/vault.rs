@@ -219,15 +219,28 @@ impl VaultPolicy {
         if !self.matches_output(output) || output.sender_offset_public_key == Default::default() {
             return None;
         }
-        let dh = Self::audit_point(audit_secret, &output.sender_offset_public_key)?;
+        Self::audit_read(audit_secret, &output.commitment, &output.encrypted_data, &output.sender_offset_public_key)
+    }
+
+    /// The reading step of `audit_open`, from the three fields a chain scan returns for an output
+    /// (commitment, encrypted data, sender offset key). It does not check the script, so a caller
+    /// that scans the chain uses it to find candidates and then confirms each one with `audit_open`
+    /// on the full output. It reads nothing that was not encrypted to the audit key.
+    pub fn audit_read(
+        audit_secret: &PrivateKey,
+        commitment: &CompressedCommitment,
+        encrypted_data: &EncryptedData,
+        sender_offset: &CompressedPublicKey,
+    ) -> Option<(u64, PrivateKey)> {
+        if *audit_secret == PrivateKey::default() {
+            return None;
+        }
+        let dh = Self::audit_point(audit_secret, sender_offset)?;
         let mask = public_key_to_output_spending_key(&dh).ok()?;
         let key = public_key_to_output_encryption_key(&dh).ok()?;
-        let (value, recovered, _memo) =
-            EncryptedData::decrypt_data(&key, &output.commitment, &output.encrypted_data).ok()?;
+        let (value, recovered, _memo) = EncryptedData::decrypt_data(&key, commitment, encrypted_data).ok()?;
         let factory = CommitmentFactory::default();
-        if recovered != mask
-            || CompressedCommitment::from_commitment(factory.commit_value(&mask, value.0)) != output.commitment
-        {
+        if recovered != mask || CompressedCommitment::from_commitment(factory.commit_value(&mask, value.0)) != *commitment {
             return None;
         }
         Some((value.0, mask))

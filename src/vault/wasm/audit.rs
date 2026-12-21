@@ -252,6 +252,22 @@ fn the_funding_builder_encrypts_the_deposit_to_the_audit_key() {
 }
 
 #[test]
+fn the_scan_probe_reads_the_same_outputs_as_audit_open_and_nothing_else() {
+    let w = world(2, 3);
+    let (output, _) = deposit(&w.policy, 3_210_000);
+    let probe = |secret: &PrivateKey, o: &TransactionOutput| {
+        crate::wallet::vault_audit_probe(&secret.to_hex(), &o.commitment.to_hex(), &o.encrypted_data.to_hex(), &o.sender_offset_public_key.to_hex()).unwrap()
+    };
+    assert_eq!(probe(&w.secret, &output), "3210000");
+    assert_eq!(probe(&PrivateKey::random(&mut rand::rng()), &output), "null", "wrong secret");
+    // an output that was not built for the audit key (a random mask) reads as nothing
+    let funding = KeyManager::new_random().unwrap();
+    let plain = create_self_utxo_impl(&funding, 3_000_000).unwrap().to_transaction_output().unwrap();
+    assert_eq!(probe(&w.secret, &plain), "null");
+    assert!(crate::wallet::vault_audit_probe("zz", "00", "00", "00").is_err());
+}
+
+#[test]
 fn audit_keys_derive_from_the_sealing_key_one_way_and_per_vault() {
     let k1 = "11".repeat(32);
     let k2 = "22".repeat(32);
