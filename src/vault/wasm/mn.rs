@@ -158,3 +158,42 @@ fn mn_fewer_than_threshold_cannot_complete() {
     // a signer outside the quorum cannot open a round
     assert!(signers[3].begin_round(&session).is_err());
 }
+
+// ---- restore: any holder of the group secrets can finish a session ----
+#[test]
+fn restored_assembler_finishes_the_same_session_and_rejects_bad_nonces() {
+    let amount = 4_999_000;
+    let (policy, members) = enroll_policy_mn(Network::Esmeralda, 2, 3);
+    let record = policy_json_with_proofs(&policy, &members);
+    let (wallet, recipient) = recipient_wallet();
+    let (input, mask) = funded_input(&policy);
+    let mut signers = signers_for(&policy, &members, &record);
+    let original = WasmVaultAssembler::new(&record, "[0,2]", &attempt_hex(40), &input, &recipient, amount, 1000).unwrap();
+    let session = original.session_json().unwrap();
+    let nonces = original.export_nonces().unwrap();
+    drop(original); // the proposer's tab is gone
+    let mut asm = WasmVaultAssembler::restore(&record, &session, &nonces).unwrap();
+    asm.import_input_mask(&mask).unwrap();
+    for q in [0usize, 2] {
+        signers[q].import_input_mask(&mask).unwrap();
+    }
+    let commitments = pack(&[0usize, 2].map(|q| signers[q].begin_round(&session).unwrap()));
+    let reveals = pack(&[0usize, 2].map(|q| signers[q].reveal(&commitments).unwrap()));
+    let proposal = asm.propose(&reveals, &commitments).unwrap();
+    let pv: Value = serde_json::from_str(&proposal).unwrap();
+    let out = serde_json::to_string(&pv["body"]["outputs"][0]).unwrap();
+    let sid = asm.review_session_id(&proposal, &mask).unwrap();
+    let receipt = wallet.confirm_vault_recipient(&sid, &recipient, &out, amount).unwrap();
+    let gates = pack(&[0usize, 2].map(|q| signers[q].approve(&proposal, &receipt, &reveals).unwrap()));
+    let partials = pack(&[0usize, 2].map(|q| signers[q].sign(&gates).unwrap()));
+    let tx = asm.finalize(&proposal, &receipt, &gates, &partials, &reveals, &commitments, 10).unwrap();
+    WasmVaultAssembler::validate_final(&record, &tx, 10).unwrap();
+    // nonces from another session, truncated, garbage: all refused
+    let other = WasmVaultAssembler::new(&record, "[0,2]", &attempt_hex(41), &input, &recipient, amount, 1000).unwrap();
+    assert!(WasmVaultAssembler::restore(&record, &session, &other.export_nonces().unwrap()).is_err());
+    assert!(WasmVaultAssembler::restore(&record, &session, "[]").is_err());
+    assert!(WasmVaultAssembler::restore(&record, &session, "[\"00\",\"00\",\"00\",\"00\"]").is_err());
+    // session of a different policy
+    let (p2, m2) = enroll_policy_mn(Network::Esmeralda, 2, 3);
+    assert!(WasmVaultAssembler::restore(&policy_json_with_proofs(&p2, &m2), &session, &nonces).is_err());
+}

@@ -77,6 +77,30 @@ impl MaskNonces {
         }
     }
 
+    /// The four secret nonces, hex encoded. They are secret to the signing group: anyone who holds
+    /// them together with the input mask can finish this one session, and nobody else can.
+    pub fn to_hex(&self) -> [String; 4] {
+        [
+            self.input_value.to_hex(),
+            self.input_mask.to_hex(),
+            self.output_value.to_hex(),
+            self.output_mask.to_hex(),
+        ]
+    }
+
+    pub fn from_hex(parts: &[String]) -> Option<Self> {
+        let [input_value, input_mask, output_value, output_mask] = parts else {
+            return None;
+        };
+        let parse = |hex: &String| (hex.len() == 64).then(|| PrivateKey::from_hex(hex).ok()).flatten();
+        Some(Self {
+            input_value: parse(input_value)?,
+            input_mask: parse(input_mask)?,
+            output_value: parse(output_value)?,
+            output_mask: parse(output_mask)?,
+        })
+    }
+
     pub fn commitments(&self) -> MaskCommitments {
         let factory = CommitmentFactory::default();
         MaskCommitments {

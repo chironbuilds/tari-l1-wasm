@@ -916,6 +916,48 @@ impl WasmVaultAssembler {
     }
 
     /// Session JSON for the signers. Includes only public mask commitments.
+    /// Rebuilds an assembler for an existing session from its exported secret nonces, so that any
+    /// holder of the group's secrets can finish a sweep whose proposer has gone offline. The
+    /// nonces must open the mask commitments in the session or the call fails.
+    #[wasm_bindgen(js_name = restore)]
+    pub fn restore(
+        policy_record: &str,
+        session_json: &str,
+        nonces_json: &str,
+    ) -> Result<WasmVaultAssembler, String> {
+        if session_json.len() > 256 * 1024 || nonces_json.len() > 4 * 1024 {
+            return Err(fail("restore input too large"));
+        }
+        let policy = parse_policy_record(policy_record)?;
+        let session: Value =
+            serde_json::from_str(session_json).map_err(|e| js_err("invalid session", e))?;
+        let fields = session_fields(&session)?;
+        let round = build_round(&policy, &fields)?;
+        let parts: Vec<String> = serde_json::from_str(nonces_json)
+            .map_err(|e| js_err("invalid nonces", e))?;
+        let nonces = MaskNonces::from_hex(&parts).ok_or_else(|| fail("invalid nonces"))?;
+        if nonces.commitments() != *round.masks() {
+            return Err(fail("nonces do not match the session"));
+        }
+        Ok(WasmVaultAssembler {
+            policy,
+            round,
+            nonces: Some(nonces),
+            input_mask: None,
+            cache: ReplayCache::new(),
+        })
+    }
+
+    /// The secret mask nonces for `restore`. Treat as a group secret (see `MaskNonces::to_hex`).
+    #[wasm_bindgen(js_name = exportNonces)]
+    pub fn export_nonces(&self) -> Result<String, String> {
+        let nonces = self
+            .nonces
+            .as_ref()
+            .ok_or_else(|| fail("assembler already finalized"))?;
+        serde_json::to_string(&nonces.to_hex()).map_err(|e| js_err("nonces", e))
+    }
+
     #[wasm_bindgen(js_name = sessionJson)]
     pub fn session_json(&self) -> Result<String, String> {
         Ok(json!({
