@@ -763,3 +763,5 @@ mod change;
 mod waive;
 #[path = "member.rs"]
 mod member;
+#[path = "audit.rs"]
+mod audit;

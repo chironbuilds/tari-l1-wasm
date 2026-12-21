@@ -1064,9 +1064,6 @@ pub fn create_vault_input_impl(
     let (mask_key, script_key) = km
         .get_next_commitment_mask_and_script_key()
         .map_err(|e| format!("vault input mask: {e}"))?;
-    let input_mask = km
-        .get_private_key(&mask_key.key_id)
-        .map_err(|e| format!("vault input mask: {e}"))?;
     let sender_offset = km
         .get_random_key(None, None)
         .map_err(|e| format!("vault input sender offset: {e}"))?;
@@ -1075,9 +1072,44 @@ pub fn create_vault_input_impl(
         .map_err(|e| format!("vault input sender offset: {e}"))?;
     let value = MicroMinotari::from(value_micro);
     let script = policy.script().map_err(|e| format!("policy script: {e}"))?;
-    let encrypted_data = km
-        .encrypt_data_for_recovery(&mask_key.key_id, None, value.as_u64(), MemoField::new_empty())
+    // A vault with an audit key gets a deposit that the audit key can read: the mask and the
+    // encryption key come from the shared point (sender offset * audit key), the same derivation a
+    // stealth output uses. Otherwise the mask is the wallet's own random one, as before.
+    let (mask_key_id, input_mask, encrypted_data) = if policy.audit().is_some() {
+        use tari_crypto::commitment::HomomorphicCommitmentFactory as _;
+        let offset_secret = km
+            .get_private_key(&sender_offset.key_id)
+            .map_err(|e| format!("vault input sender offset: {e}"))?;
+        let mask = policy
+            .audit_mask_for_offset(&offset_secret)
+            .ok_or_else(|| "audit mask derivation failed".to_string())?;
+        let key = policy
+            .audit_encryption_key_for_offset(&offset_secret)
+            .ok_or_else(|| "audit encryption key derivation failed".to_string())?;
+        let mask_id = km
+            .create_encrypted_key(mask.clone(), None)
+            .map_err(|e| format!("vault input mask: {e}"))?;
+        let commitment = tari_common_types::types::CompressedCommitment::from_commitment(
+            tari_common_types::types::CommitmentFactory::default().commit_value(&mask, value_micro),
+        );
+        let data = tari_transaction_components::transaction_components::EncryptedData::encrypt_data(
+            &key,
+            &commitment,
+            value.into(),
+            &mask,
+            MemoField::new_empty(),
+        )
         .map_err(|e| format!("vault input encryption: {e}"))?;
+        (mask_id, mask, data)
+    } else {
+        let input_mask = km
+            .get_private_key(&mask_key.key_id)
+            .map_err(|e| format!("vault input mask: {e}"))?;
+        let data = km
+            .encrypt_data_for_recovery(&mask_key.key_id, None, value.as_u64(), MemoField::new_empty())
+            .map_err(|e| format!("vault input encryption: {e}"))?;
+        (mask_key.key_id.clone(), input_mask, data)
+    };
     let features = OutputFeatures::default();
     let covenant = Covenant::default();
     let message = TransactionOutput::metadata_signature_message_from_parts(
@@ -1090,7 +1122,7 @@ pub fn create_vault_input_impl(
     );
     let metadata_sig = km
         .get_metadata_signature(
-            &mask_key.key_id,
+            &mask_key_id,
             &value.into(),
             &sender_offset.key_id,
             TransactionOutputVersion::get_current_version(),
@@ -1100,7 +1132,7 @@ pub fn create_vault_input_impl(
         .map_err(|e| format!("vault input metadata signature: {e}"))?;
     let wallet_output = WalletOutput::new_current_version(
         value,
-        mask_key.key_id,
+        mask_key_id,
         features,
         script,
         Default::default(),
@@ -1131,6 +1163,7 @@ pub fn build_vault_funding(
     amount_micro: u64,
     fee_micro: u64,
     destination: &TariAddress,
+    audit_secret: Option<&PrivateKey>,
 ) -> Result<
     (
         tari_transaction_components::transaction_components::Transaction,
@@ -1148,6 +1181,9 @@ pub fn build_vault_funding(
     if inputs.is_empty() {
         return Err("at least one input is required".to_string());
     }
+    // A vault with an audit key is funded "to" the audit address, so the deposit is encrypted to it.
+    let audit_destination = policy.audit_destination();
+    let destination = audit_destination.as_ref().unwrap_or(destination);
     set_current_network(network).map_err(|_| "invalid network".to_string())?;
     let constants = constants_for_height(network, 100);
     let mut builder =
@@ -1183,6 +1219,19 @@ pub fn build_vault_funding(
         }
     }
     let deposit_output = deposit.ok_or_else(|| "funding did not create a policy output".to_string())?;
+    // With an audit key the deposit is encrypted to that key, not to this wallet, so the mask comes
+    // from the audit secret (every member can derive it). Without the secret we cannot record the
+    // deposit, so this fails rather than return a deposit nobody can spend.
+    if policy.audit().is_some() {
+        let secret = audit_secret.ok_or_else(|| "this vault has an audit key: the audit secret is required to record the deposit".to_string())?;
+        let (value, mask) = policy
+            .audit_open(secret, &deposit_output)
+            .ok_or_else(|| "the deposit is not readable with the audit secret".to_string())?;
+        if value != amount_micro {
+            return Err("the deposit value does not match".to_string());
+        }
+        return Ok((tx, deposit_output, mask));
+    }
     // Recover the deposit mask from the wallet (stealth DH to our own address).
     let recovered = km
         .try_output_key_recovery(
@@ -1594,10 +1643,25 @@ pub struct WasmVaultFundingBuilder {
     inputs: Vec<WalletOutput>,
     amount_micro: u64,
     fee_micro: u64,
+    audit_secret: Option<PrivateKey>,
 }
 
 #[wasm_bindgen]
 impl WasmVaultFundingBuilder {
+    /// Gives the builder the vault's audit secret. Needed, and checked against the policy, when the
+    /// vault has an audit key.
+    #[wasm_bindgen(js_name = withAuditSecret)]
+    pub fn with_audit_secret(&mut self, secret_hex: &str) -> Result<(), JsValue> {
+        let secret = PrivateKey::from_hex(secret_hex).map_err(|_| JsValue::from_str("invalid audit secret"))?;
+        let policy = crate::vault::wasm::parse_policy_record(&self.policy_record).map_err(|e| JsValue::from_str(&e))?;
+        match policy.audit() {
+            Some(a) if *a == CompressedPublicKey::from_secret_key(&secret) => {}
+            _ => return Err(JsValue::from_str("audit secret does not match the policy")),
+        }
+        self.audit_secret = Some(secret);
+        Ok(())
+    }
+
     /// Creates a funding builder from a spending wallet and a verified policy record.
     #[wasm_bindgen(constructor)]
     pub fn new(wallet: &WasmWallet, policy_record: &str) -> Result<WasmVaultFundingBuilder, JsValue> {
@@ -1612,6 +1676,7 @@ impl WasmVaultFundingBuilder {
             inputs: Vec::new(),
             amount_micro: 0,
             fee_micro: 0,
+            audit_secret: None,
         })
     }
 
@@ -1648,6 +1713,7 @@ impl WasmVaultFundingBuilder {
             self.amount_micro,
             self.fee_micro,
             &destination,
+            self.audit_secret.as_ref(),
         )
         .map_err(|e| JsValue::from_str(&e))?;
         Ok(serde_json::json!({
@@ -1821,6 +1887,56 @@ impl WasmWallet {
             .map_err(|e| js_err("spend key unavailable", e))?;
         Ok(vault_wrap_key(&(&ephemeral * &secret), context))
     }
+}
+
+/// The vault's audit key pair, derived from the sealing key `K` (which every member holds and the
+/// relay never sees) and the vault id. Every member derives the same pair, so nothing has to be
+/// agreed or delivered. The audit secret cannot be used to recover `K` (one-way hash), and it is a
+/// different scalar from every signing key (a separate domain), so it can read amounts and do
+/// nothing else. Returns `{secretHex, publicHex}`.
+#[wasm_bindgen(js_name = deriveVaultAudit)]
+pub fn derive_vault_audit(network: &str, sealing_key_hex: &str, vault_id_hex: &str) -> Result<String, String> {
+    use blake2::{digest::consts::U64, Blake2b, Digest};
+    use tari_crypto::keys::SecretKey as _;
+    let network = Network::from_str(network).map_err(|_| "invalid network".to_string())?;
+    let sealing = hex_bytes(sealing_key_hex).filter(|b| b.len() == 32).ok_or_else(|| "invalid sealing key".to_string())?;
+    if vault_id_hex.is_empty() || vault_id_hex.len() > 128 || !vault_id_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid vault id".to_string());
+    }
+    let mut hasher = Blake2b::<U64>::new();
+    hasher.update(b"outruna-vault-audit-v1");
+    hasher.update([network.as_byte()]);
+    hasher.update(&sealing);
+    hasher.update(vault_id_hex.to_ascii_lowercase().as_bytes());
+    let secret = PrivateKey::from_uniform_bytes(&hasher.finalize()).map_err(|_| "key derivation failed".to_string())?;
+    if secret == PrivateKey::default() {
+        return Err("key derivation failed".to_string());
+    }
+    Ok(serde_json::json!({
+        "secretHex": secret.to_hex(),
+        "publicHex": CompressedPublicKey::from_secret_key(&secret).to_hex(),
+    })
+    .to_string())
+}
+
+fn hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    use tari_utilities::hex::Hex as _;
+    Vec::<u8>::from_hex(hex).ok()
+}
+
+/// What the audit secret can read from one vault output: `{valueMicro, maskHex}`, or `null` if the
+/// output is not this vault's or was not built for the audit key. It reads the amount and the
+/// blinding factor and does nothing else.
+#[wasm_bindgen(js_name = vaultAuditOpen)]
+pub fn vault_audit_open(policy_record: &str, audit_secret_hex: &str, output_json: &str) -> Result<String, String> {
+    let policy = crate::vault::wasm::parse_policy_record(policy_record)?;
+    let secret = PrivateKey::from_hex(audit_secret_hex).map_err(|_| "invalid audit secret".to_string())?;
+    let output: tari_transaction_components::transaction_components::TransactionOutput =
+        serde_json::from_str(output_json).map_err(|_| "invalid output".to_string())?;
+    Ok(match policy.audit_open(&secret, &output) {
+        Some((value, mask)) => serde_json::json!({ "valueMicro": value.to_string(), "maskHex": mask.to_hex() }).to_string(),
+        None => "null".to_string(),
+    })
 }
 
 /// Checks a signature made with `signVaultMember` against an address.

@@ -70,6 +70,10 @@ pub struct VaultRound {
     /// True when the payment deliberately goes ahead without the recipient wallet's receipt. This is
     /// part of the context, so signers that disagree about it cannot complete a round together.
     receipt_waived: bool,
+    /// The audit secret, when this signer holds it. A signer that has it refuses a change output
+    /// that is not built for the policy's audit key; see `change_is_auditable`. It never leaves
+    /// this struct and is not part of any message.
+    audit_secret: Option<PrivateKey>,
     context: FixedHash,
     masks: MaskCommitments,
 }
@@ -153,9 +157,16 @@ impl VaultRound {
             fee,
             change,
             receipt_waived: false,
+            audit_secret: None,
             context,
             masks,
         })
+    }
+
+    /// Gives the round the audit secret so the signer can check that change is auditable.
+    pub fn with_audit_secret(mut self, secret: Option<PrivateKey>) -> Self {
+        self.audit_secret = secret;
+        self
     }
 
     /// Marks the round as not needing the recipient's receipt. The output is still locked to the

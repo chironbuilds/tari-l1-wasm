@@ -425,7 +425,13 @@ pub(crate) fn parse_policy_record(record: &str) -> Result<VaultPolicy, String> {
         .iter()
         .map(wallet_sig_from_json)
         .collect::<Result<Vec<_>, String>>()?;
-    VaultPolicy::enroll(network, threshold, members, &proofs).ok_or_else(|| fail("policy enrollment rejected"))
+    let audit = match value.get("auditKeyHex") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(hex)) => Some(parse_compressed_pub_hex("audit public key", hex)?),
+        Some(_) => return Err(fail("invalid audit key")),
+    };
+    VaultPolicy::enroll_with_audit(network, threshold, members, audit, &proofs)
+        .ok_or_else(|| fail("policy enrollment rejected"))
 }
 
 struct SessionFields {
@@ -599,6 +605,9 @@ pub struct WasmVaultSigner {
     state: SignerState,
     cache: ReplayCache,
     input_mask: Option<PrivateKey>,
+    /// The vault's audit secret, if this member holds it. Used only to check that change outputs
+    /// are built for the audit key. It is never sent anywhere.
+    audit_secret: Option<PrivateKey>,
 }
 
 impl WasmVaultSigner {
@@ -617,6 +626,11 @@ impl WasmVaultSigner {
         Ok(response)
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_audit_secret(&self) -> bool {
+        self.audit_secret.is_some()
+    }
+
     fn require_policy(&self) -> Result<&VaultPolicy, String> {
         self.policy.as_ref().ok_or_else(|| fail("signer not bound"))
     }
@@ -629,7 +643,7 @@ impl WasmVaultSigner {
             serde_json::from_str(session_json).map_err(|e| js_err("invalid session", e))?;
         let fields = session_fields(&value)?;
         let policy = self.require_policy()?;
-        let round = build_round(policy, &fields)?;
+        let round = build_round(policy, &fields)?.with_audit_secret(self.audit_secret.clone());
         Ok((fields, round))
     }
 }
@@ -651,6 +665,7 @@ impl WasmVaultSigner {
             state: SignerState::Idle,
             cache: ReplayCache::new(),
             input_mask: None,
+            audit_secret: None,
         })
     }
 
@@ -672,6 +687,7 @@ impl WasmVaultSigner {
             state: SignerState::Idle,
             cache: ReplayCache::new(),
             input_mask: None,
+            audit_secret: None,
         })
     }
 
@@ -690,6 +706,7 @@ impl WasmVaultSigner {
             state: SignerState::Idle,
             cache: ReplayCache::new(),
             input_mask: None,
+            audit_secret: None,
         })
     }
 
@@ -737,6 +754,42 @@ impl WasmVaultSigner {
         Ok(wallet_sig_to_json(&signature).to_string())
     }
 
+    /// As `enrollmentProof`, for a policy that carries an audit public key.
+    #[wasm_bindgen(js_name = enrollmentProofWithAudit)]
+    pub fn enrollment_proof_with_audit(&self, members_json: &str, threshold: u32, audit_key_hex: &str) -> Result<String, String> {
+        let value: Value =
+            serde_json::from_str(members_json).map_err(|e| js_err("invalid members", e))?;
+        let members = parse_members(
+            value
+                .as_array()
+                .ok_or_else(|| fail("members must be an array"))?,
+        )?;
+        let threshold = parse_threshold(&Value::from(threshold))?;
+        if threshold > members.len() {
+            return Err(fail("invalid policy threshold"));
+        }
+        let audit = parse_compressed_pub_hex("audit public key", audit_key_hex)?;
+        let id = VaultPolicy::enrollment_id_with_audit(self.network, threshold, &members, Some(&audit));
+        let signature = WalletMessageSchnorrSignature::sign(&self.key, id.as_bytes(), &mut rand::rng())
+            .map_err(|e| js_err("enrollment proof failed", e))?;
+        Ok(wallet_sig_to_json(&signature).to_string())
+    }
+
+    /// Gives this signer the vault's audit secret. It must match the audit key in the bound policy.
+    /// With it the signer checks, before approving, that any change output can be read with the
+    /// audit key. Without it, a signer refuses any sweep with change under an audit policy.
+    #[wasm_bindgen(js_name = setAuditSecret)]
+    pub fn set_audit_secret(&mut self, secret_hex: &str) -> Result<(), String> {
+        let secret = parse_key_hex("audit secret", secret_hex)?;
+        let policy = self.require_policy()?;
+        match policy.audit() {
+            Some(audit) if *audit == CompressedPublicKey::from_secret_key(&secret) && secret != PrivateKey::default() => {}
+            _ => return Err(fail("audit secret does not match the policy")),
+        }
+        self.audit_secret = Some(secret);
+        Ok(())
+    }
+
     /// Binds this signer to a verified policy record and member slot.
     #[wasm_bindgen]
     pub fn bind(&mut self, policy_record: &str, member_index: u32) -> Result<String, String> {
@@ -755,6 +808,7 @@ impl WasmVaultSigner {
         }
         let id = policy.id().to_hex();
         self.policy = Some(policy);
+        self.audit_secret = None;
         self.member = member_index as usize;
         self.state = SignerState::Idle;
         self.cache.clear();
@@ -812,6 +866,9 @@ impl WasmVaultSigner {
             .map_err(|e| js_err("invalid proposal", e))?;
         let input_mask = self.input_mask.as_ref().ok_or_else(|| fail("input mask not imported"))?;
         let review = round.review(&proposal, input_mask).ok_or_else(|| fail("review rejected"))?;
+        if !round.change_is_auditable(&proposal) {
+            return Err(fail("the change output is not built for the vault's audit key"));
+        }
         let (output, _) = round
             .split_outputs(&proposal)
             .ok_or_else(|| fail("proposal outputs do not match the session"))?;
@@ -972,8 +1029,16 @@ impl WasmVaultAssembler {
         let recipient = TariAddress::from_base58(recipient)
             .map_err(|e| js_err("invalid recipient", e))?;
         let (nonces, change) = if change_micro > 0 {
-            let mask = PrivateKey::random(&mut rand::rng());
-            (MaskNonces::fresh_with_change(), Some(ChangeTerms { amount: change_micro, mask }))
+            let nonces = MaskNonces::fresh_with_change();
+            let mask = match policy.audit() {
+                // Built for the audit key: the mask is derived from the change offset and the key.
+                Some(_) => nonces
+                    .change_offset()
+                    .and_then(|offset| policy.audit_mask_for_offset(offset))
+                    .ok_or_else(|| fail("could not derive the change mask"))?,
+                None => PrivateKey::random(&mut rand::rng()),
+            };
+            (nonces, Some(ChangeTerms { amount: change_micro, mask }))
         } else {
             (MaskNonces::fresh(), None)
         };
@@ -1109,6 +1174,19 @@ impl WasmVaultAssembler {
             })
             .to_string(),
         ))
+    }
+
+    /// Gives the assembler the vault's audit secret. `finalize` re-runs the same review as a signer,
+    /// including the audit check on change, so it needs the secret for an audit policy.
+    #[wasm_bindgen(js_name = setAuditSecret)]
+    pub fn set_audit_secret(&mut self, secret_hex: &str) -> Result<(), String> {
+        let secret = parse_key_hex("audit secret", secret_hex)?;
+        match self.policy.audit() {
+            Some(audit) if *audit == CompressedPublicKey::from_secret_key(&secret) && secret != PrivateKey::default() => {}
+            _ => return Err(fail("audit secret does not match the policy")),
+        }
+        self.round = self.round.clone().with_audit_secret(Some(secret));
+        Ok(())
     }
 
     /// Imports the vault input commitment mask. Stays inside this object.

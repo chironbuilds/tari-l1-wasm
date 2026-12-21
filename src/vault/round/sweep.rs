@@ -229,10 +229,21 @@ impl VaultRound {
         let commitment =
             CompressedCommitment::from_commitment(factory.commit_value(&change.mask, change.amount));
         let range_proof = key_manager.construct_range_proof(&mask_id, change.amount, 0).ok()?;
-        // Nobody needs to recover the change from the chain: every member holds the mask through
-        // the session. A throwaway encryption key keeps the output well-formed.
+        // Without an audit key nobody needs to recover the change from the chain: every member holds
+        // the mask through the session, and a throwaway encryption key keeps the output well-formed.
+        // With one, the encryption key comes from the shared point with the audit key, and the mask
+        // must be the one derived from the same point, so the audit key opens this output.
+        let encryption_key = match self.policy.audit() {
+            None => PrivateKey::random(&mut rng),
+            Some(_) => {
+                if self.policy.audit_mask_for_offset(sender_offset).as_ref() != Some(&change.mask) {
+                    return None;
+                }
+                self.policy.audit_encryption_key_for_offset(sender_offset)?
+            }
+        };
         let encrypted_data = EncryptedData::encrypt_data(
-            &PrivateKey::random(&mut rng),
+            &encryption_key,
             &commitment,
             change.amount.into(),
             &change.mask,
@@ -385,6 +396,29 @@ impl VaultRound {
         Some(transaction)
     }
 
+    /// For a policy with an audit key: a change output must open under the audit secret to exactly
+    /// the session's amount and mask. A signer that has no audit secret cannot check this and
+    /// therefore refuses (fail closed). Without an audit key, or without change, there is nothing to
+    /// check.
+    pub fn change_is_auditable(&self, proposal: &Transaction) -> bool {
+        if self.policy.audit().is_none() {
+            return true;
+        }
+        let Some(change) = self.change() else {
+            return true;
+        };
+        let Some(secret) = self.audit_secret.as_ref() else {
+            return false;
+        };
+        let Some((_, Some(change_output))) = self.split_outputs(proposal) else {
+            return false;
+        };
+        matches!(
+            self.policy.audit_open(secret, change_output),
+            Some((value, mask)) if value == change.amount && mask == change.mask
+        )
+    }
+
     pub(super) fn verify_proposal(
         &self,
         commitments: &[VaultCommitment],
@@ -422,6 +456,9 @@ impl VaultRound {
             .stealth_address_script_spending_key(&mask_id, self.recipient.public_spend_key())
             .ok()?;
         if output.script != push_pubkey_script(&key) {
+            return None;
+        }
+        if !self.change_is_auditable(proposal) {
             return None;
         }
         let review = self.review(proposal, input_mask)?;
