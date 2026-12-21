@@ -113,6 +113,7 @@ fn independent_signers_complete_sweep_and_reject_coordinator_redirect() {
             input_mask: nonces.input_mask.clone(),
             output_value: nonces.output_value.clone(),
             output_mask: nonces.output_mask.clone(),
+            change_offset: None,
         };
         let mut tampered = reveals.clone();
         tampered[1].dh_share = &tampered[1].dh_share + &tampered[1].sender_offset;
@@ -150,7 +151,7 @@ fn independent_signers_complete_sweep_and_reject_coordinator_redirect() {
             assert!(other.propose(&commitments, &reveals, &input_mask).is_none());
             let offset = &reveals[0].sender_offset + &reveals[1].sender_offset;
             let redirected = other
-                .build_proposal(offset, &shared_secret(&reveals).unwrap(), &input_mask)
+                .build_proposal(offset, &shared_secret(&reveals).unwrap(), &input_mask, None)
                 .unwrap();
             let other_review = other.review(&redirected, &input_mask).unwrap();
             let recipient_receipt = receipt(

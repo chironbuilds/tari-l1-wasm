@@ -44,6 +44,19 @@ use sweep::{MaskCommitments, VaultPartial};
 /// Upper bound on the network fee of a single vault sweep, in micro-Minotari (1 XTM).
 pub const MAX_VAULT_FEE_MICRO: u64 = 1_000_000;
 
+/// Part of the input that is returned to the vault instead of being paid out.
+///
+/// The change output is built by the coordinator alone (it needs no signer secrets: its only
+/// protection is that it is locked to the vault's own policy script). Signers never trust it: they
+/// check the script, the commitment opening, the range proof and the value balance themselves.
+#[derive(Clone)]
+pub struct ChangeTerms {
+    pub amount: u64,
+    /// The commitment mask of the change output. It is shared with every signer through the session
+    /// so that the vault can spend the change later; it is not secret from the group.
+    pub mask: PrivateKey,
+}
+
 #[derive(Clone)]
 pub struct VaultRound {
     policy: VaultPolicy,
@@ -53,6 +66,7 @@ pub struct VaultRound {
     recipient: TariAddress,
     amount: u64,
     fee: u64,
+    change: Option<ChangeTerms>,
     context: FixedHash,
     masks: MaskCommitments,
 }
@@ -68,7 +82,29 @@ impl VaultRound {
         fee: u64,
         masks: MaskCommitments,
     ) -> Option<Self> {
+        Self::new_with_change(policy, quorum, attempt, input, recipient, amount, fee, None, masks)
+    }
+
+    pub fn new_with_change(
+        policy: VaultPolicy,
+        quorum: Vec<usize>,
+        attempt: FixedHash,
+        input: TransactionOutput,
+        recipient: TariAddress,
+        amount: u64,
+        fee: u64,
+        change: Option<ChangeTerms>,
+        masks: MaskCommitments,
+    ) -> Option<Self> {
         policy.quorum(&quorum)?;
+        if let Some(change) = &change {
+            if change.amount == 0
+                || change.mask == PrivateKey::default()
+                || amount.checked_add(fee)?.checked_add(change.amount).is_none()
+            {
+                return None;
+            }
+        }
         if attempt == FixedHash::zero()
             || !policy.matches_output(&input)
             || !valid_vault_recipient(&recipient, policy.network())
@@ -83,9 +119,14 @@ impl VaultRound {
         {
             return None;
         }
+        let change_tag = match &change {
+            // The legacy (no change) context is unchanged byte for byte.
+            None => String::new(),
+            Some(change) => format!(":change:{}:{}", change.amount, blake2b_256_hex(change.mask.as_bytes())),
+        };
         let context = digest(
             format!(
-                "outruna-vault-round-v1:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+                "outruna-vault-round-v1:{}:{}:{}:{}:{}:{}:{}:{}:{}{}",
                 policy.id().to_hex(),
                 quorum.iter().map(|index| index.to_string()).collect::<Vec<_>>().join(","),
                 attempt.to_hex(),
@@ -95,6 +136,7 @@ impl VaultRound {
                 fee,
                 masks.input.to_hex(),
                 masks.output.to_hex(),
+                change_tag,
             )
             .as_bytes(),
         );
@@ -106,9 +148,38 @@ impl VaultRound {
             recipient,
             amount,
             fee,
+            change,
             context,
             masks,
         })
+    }
+
+    pub fn change(&self) -> Option<&ChangeTerms> {
+        self.change.as_ref()
+    }
+
+    /// Value of the vault input being spent: the payment, the fee and any change.
+    pub fn input_value(&self) -> u64 {
+        self.amount + self.fee + self.change.as_ref().map_or(0, |change| change.amount)
+    }
+
+    /// Splits a proposal's outputs into the recipient output and (when this round has change) the
+    /// change output. The change output is the one locked to the vault script; there must be exactly
+    /// one of those when, and only when, the round has change.
+    pub fn split_outputs<'a>(
+        &self,
+        proposal: &'a Transaction,
+    ) -> Option<(&'a TransactionOutput, Option<&'a TransactionOutput>)> {
+        let script = self.policy.script().ok()?;
+        match (proposal.body.outputs().as_slice(), &self.change) {
+            ([output], None) => Some((output, None)),
+            ([first, second], Some(_)) => match (first.script == script, second.script == script) {
+                (false, true) => Some((first, Some(second))),
+                (true, false) => Some((second, Some(first))),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     pub fn context(&self) -> &FixedHash {

@@ -46,7 +46,7 @@ use wasm_bindgen::prelude::*;
 use super::{
     RecipientDhProof, VaultPolicy,
     round::{
-        VaultCommitment, VaultReveal, VaultRound,
+        ChangeTerms, VaultCommitment, VaultReveal, VaultRound,
         sweep::{MaskCommitments, MaskNonces, VaultPartial},
     },
 };
@@ -437,6 +437,7 @@ struct SessionFields {
     recipient: TariAddress,
     amount: u64,
     fee: u64,
+    change: Option<ChangeTerms>,
     masks: MaskCommitments,
 }
 
@@ -504,6 +505,14 @@ fn session_fields(value: &Value) -> Result<SessionFields, String> {
                 .ok_or_else(|| fail("missing output mask commitment"))?,
         )?,
     };
+    let change = match (value.get("changeMicro"), value.get("changeMaskHex")) {
+        (None, None) => None,
+        (Some(amount), Some(mask)) => Some(ChangeTerms {
+            amount: parse_u64("session change", amount)?,
+            mask: parse_key_hex("session change mask", mask.as_str().ok_or_else(|| fail("invalid change mask"))?)?,
+        }),
+        _ => return Err(fail("incomplete change terms")),
+    };
     Ok(SessionFields {
         network,
         policy_id,
@@ -513,6 +522,7 @@ fn session_fields(value: &Value) -> Result<SessionFields, String> {
         recipient,
         amount,
         fee,
+        change,
         masks,
     })
 }
@@ -532,7 +542,7 @@ fn build_round(policy: &VaultPolicy, fields: &SessionFields) -> Result<VaultRoun
     if policy.quorum(&fields.quorum).is_none() {
         return Err(fail("invalid session quorum"));
     }
-    VaultRound::new(
+    VaultRound::new_with_change(
         policy.clone(),
         fields.quorum.clone(),
         fields.attempt,
@@ -540,6 +550,7 @@ fn build_round(policy: &VaultPolicy, fields: &SessionFields) -> Result<VaultRoun
         fields.recipient.clone(),
         fields.amount,
         fields.fee,
+        fields.change.clone(),
         fields.masks.clone(),
     )
     .ok_or_else(|| fail("invalid session terms"))
@@ -765,9 +776,9 @@ impl WasmVaultSigner {
             .map_err(|e| js_err("invalid proposal", e))?;
         let input_mask = self.input_mask.as_ref().ok_or_else(|| fail("input mask not imported"))?;
         let review = round.review(&proposal, input_mask).ok_or_else(|| fail("review rejected"))?;
-        let [output] = proposal.body.outputs().as_slice() else {
-            return Err(fail("proposal must contain one output"));
-        };
+        let (output, _) = round
+            .split_outputs(&proposal)
+            .ok_or_else(|| fail("proposal outputs do not match the session"))?;
         let [input] = proposal.body.inputs().as_slice() else {
             return Err(fail("proposal must contain one input"));
         };
@@ -781,6 +792,7 @@ impl WasmVaultSigner {
             "recipient": round.recipient().to_base58(),
             "amountMicro": round.amount().to_string(),
             "feeMicro": round.fee().to_string(),
+            "changeMicro": round.change().map_or(0, |change| change.amount).to_string(),
             "inputHashHex": round.input().hash().to_hex(),
             "sessionIdHex": review.session_id().to_hex(),
             "outputHashHex": vault_recipient_output_hash(output.clone()).to_hex(),
@@ -880,6 +892,38 @@ impl WasmVaultAssembler {
         amount_micro: u64,
         fee_micro: u64,
     ) -> Result<WasmVaultAssembler, String> {
+        Self::build(policy_record, quorum_json, attempt_hex, input_json, recipient, amount_micro, fee_micro, 0)
+    }
+
+    /// Like the constructor, but spends only part of the deposit: `amount_micro` goes to the
+    /// recipient and `change_micro` returns to the vault as a new deposit. The deposit's value must
+    /// be exactly amount + fee + change (the input mask commitment check enforces it).
+    #[wasm_bindgen(js_name = withChange)]
+    pub fn with_change(
+        policy_record: &str,
+        quorum_json: &str,
+        attempt_hex: &str,
+        input_json: &str,
+        recipient: &str,
+        amount_micro: u64,
+        fee_micro: u64,
+        change_micro: u64,
+    ) -> Result<WasmVaultAssembler, String> {
+        Self::build(policy_record, quorum_json, attempt_hex, input_json, recipient, amount_micro, fee_micro, change_micro)
+    }
+}
+
+impl WasmVaultAssembler {
+    fn build(
+        policy_record: &str,
+        quorum_json: &str,
+        attempt_hex: &str,
+        input_json: &str,
+        recipient: &str,
+        amount_micro: u64,
+        fee_micro: u64,
+        change_micro: u64,
+    ) -> Result<WasmVaultAssembler, String> {
         let policy = parse_policy_record(policy_record)?;
         let quorum_value: Value =
             serde_json::from_str(quorum_json).map_err(|e| js_err("invalid quorum", e))?;
@@ -893,9 +937,14 @@ impl WasmVaultAssembler {
             serde_json::from_str(input_json).map_err(|e| js_err("invalid input", e))?;
         let recipient = TariAddress::from_base58(recipient)
             .map_err(|e| js_err("invalid recipient", e))?;
-        let nonces = MaskNonces::fresh();
+        let (nonces, change) = if change_micro > 0 {
+            let mask = PrivateKey::random(&mut rand::rng());
+            (MaskNonces::fresh_with_change(), Some(ChangeTerms { amount: change_micro, mask }))
+        } else {
+            (MaskNonces::fresh(), None)
+        };
         let masks = nonces.commitments();
-        let round = VaultRound::new(
+        let round = VaultRound::new_with_change(
             policy.clone(),
             quorum,
             attempt,
@@ -903,6 +952,7 @@ impl WasmVaultAssembler {
             recipient,
             amount_micro,
             fee_micro,
+            change,
             masks,
         )
         .ok_or_else(|| fail("invalid sweep session"))?;
@@ -915,7 +965,10 @@ impl WasmVaultAssembler {
         })
     }
 
-    /// Session JSON for the signers. Includes only public mask commitments.
+}
+
+#[wasm_bindgen]
+impl WasmVaultAssembler {
     /// Rebuilds an assembler for an existing session from its exported secret nonces, so that any
     /// holder of the group's secrets can finish a sweep whose proposer has gone offline. The
     /// nonces must open the mask commitments in the session or the call fails.
@@ -936,7 +989,7 @@ impl WasmVaultAssembler {
         let parts: Vec<String> = serde_json::from_str(nonces_json)
             .map_err(|e| js_err("invalid nonces", e))?;
         let nonces = MaskNonces::from_hex(&parts).ok_or_else(|| fail("invalid nonces"))?;
-        if nonces.commitments() != *round.masks() {
+        if nonces.commitments() != *round.masks() || nonces.change_offset().is_some() != round.change().is_some() {
             return Err(fail("nonces do not match the session"));
         }
         Ok(WasmVaultAssembler {
@@ -958,9 +1011,11 @@ impl WasmVaultAssembler {
         serde_json::to_string(&nonces.to_hex()).map_err(|e| js_err("nonces", e))
     }
 
+    /// Session JSON for the signers. Includes only public mask commitments (and, for a sweep with
+    /// change, the change amount and mask, which every member of the group needs).
     #[wasm_bindgen(js_name = sessionJson)]
     pub fn session_json(&self) -> Result<String, String> {
-        Ok(json!({
+        let mut session = json!({
             "kind": "outruna-tari-vault-session-v1",
             "network": self.policy.network().as_key_str(),
             "policyIdHex": self.policy.id().to_hex(),
@@ -972,8 +1027,44 @@ impl WasmVaultAssembler {
             "feeMicro": self.round.fee().to_string(),
             "maskInputHex": self.round.masks().input.to_hex(),
             "maskOutputHex": self.round.masks().output.to_hex(),
-        })
-        .to_string())
+        });
+        if let Some(change) = self.round.change() {
+            session["changeMicro"] = json!(change.amount.to_string());
+            session["changeMaskHex"] = json!(change.mask.to_hex());
+        }
+        Ok(session.to_string())
+    }
+
+    /// The new vault deposit created by a finished sweep's change output, as
+    /// `{outputJson, inputMaskHex, valueMicro}`, or nothing if the sweep had no change. The output
+    /// is verified to be locked to this policy and to open to the session's change terms.
+    #[wasm_bindgen(js_name = changeDeposit)]
+    pub fn change_deposit(&self, transaction_json: &str) -> Result<Option<String>, String> {
+        let Some(change) = self.round.change() else {
+            return Ok(None);
+        };
+        let tx: Transaction = serde_json::from_str(transaction_json).map_err(|e| js_err("transaction", e))?;
+        let (_, output) = self
+            .round
+            .split_outputs(&tx)
+            .ok_or_else(|| fail("transaction outputs do not match the session"))?;
+        let output = output.ok_or_else(|| fail("transaction has no change output"))?;
+        use tari_common_types::types::CommitmentFactory;
+        use tari_crypto::commitment::HomomorphicCommitmentFactory;
+        if output.commitment
+            != CompressedCommitment::from_commitment(CommitmentFactory::default().commit_value(&change.mask, change.amount))
+            || !self.policy.matches_output(output)
+        {
+            return Err(fail("change output does not match the session"));
+        }
+        Ok(Some(
+            json!({
+                "outputJson": serde_json::to_string(output).map_err(|e| js_err("output", e))?,
+                "inputMaskHex": change.mask.to_hex(),
+                "valueMicro": change.amount.to_string(),
+            })
+            .to_string(),
+        ))
     }
 
     /// Imports the vault input commitment mask. Stays inside this object.
@@ -987,6 +1078,18 @@ impl WasmVaultAssembler {
         Ok(())
     }
 
+    /// The payment output of a proposal (the one the recipient must confirm), as output JSON.
+    /// With change the output order is by commitment, so callers must not assume an index.
+    #[wasm_bindgen(js_name = recipientOutput)]
+    pub fn recipient_output(&self, proposal_json: &str) -> Result<String, String> {
+        let proposal: Transaction = serde_json::from_str(proposal_json).map_err(|e| js_err("invalid proposal", e))?;
+        let (output, _) = self
+            .round
+            .split_outputs(&proposal)
+            .ok_or_else(|| fail("proposal outputs do not match the session"))?;
+        serde_json::to_string(output).map_err(|e| js_err("output", e))
+    }
+
     /// Builds the proposed sweep from both reveals.
     #[wasm_bindgen]
     pub fn propose(&self, reveals_json: &str, commitments_json: &str) -> Result<String, String> {
@@ -996,9 +1099,10 @@ impl WasmVaultAssembler {
             .input_mask
             .as_ref()
             .ok_or_else(|| fail("input mask not imported"))?;
+        let change_offset = self.nonces.as_ref().and_then(|nonces| nonces.change_offset());
         let proposal = self
             .round
-            .propose(&commitments, &reveals, input_mask)
+            .propose_with_change(&commitments, &reveals, input_mask, change_offset)
             .ok_or_else(|| fail("propose rejected"))?;
         Ok(serde_json::to_string(&proposal).map_err(|e| js_err("proposal", e))?)
     }
@@ -1010,8 +1114,13 @@ impl WasmVaultAssembler {
         let [input] = tx.body.inputs().as_slice() else {
             return Err(fail("expected one vault input"));
         };
-        if tx.body.outputs().len() != 1 || tx.body.kernels().len() != 1 ||
-            input.script().ok() != policy.script().ok().as_ref()
+        let vault_script = policy.script().ok();
+        let vault_outputs = tx.body.outputs().iter().filter(|o| Some(&o.script) == vault_script.as_ref()).count();
+        // One payment output, plus at most one change output locked back to the vault.
+        if !(1..=2).contains(&tx.body.outputs().len())
+            || vault_outputs != tx.body.outputs().len() - 1
+            || tx.body.kernels().len() != 1
+            || input.script().ok() != vault_script.as_ref()
         {
             return Err(fail("invalid vault sweep"));
         }

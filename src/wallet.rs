@@ -789,13 +789,51 @@ pub fn review_vault_sweep(
     fee_micro: u64,
     tx: &tari_transaction_components::transaction_components::Transaction,
 ) -> Option<VaultSweepReview> {
+    review_vault_sweep_with_change(
+        policy,
+        quorum,
+        attempt,
+        resolved_input,
+        input_mask,
+        recipient,
+        amount_micro,
+        fee_micro,
+        None,
+        tx,
+    )
+}
+
+/// As `review_vault_sweep`, for a sweep that also returns `change = (amount, mask)` to the vault.
+///
+/// A change output is accepted only if it is locked to the vault's own policy script, opens to the
+/// stated amount under the stated mask, is otherwise plain with a valid range proof, and the whole
+/// transaction balances (input = payment + fee + change). Nothing about it is taken on trust.
+pub fn review_vault_sweep_with_change(
+    policy: &crate::vault::VaultPolicy,
+    quorum: &[usize],
+    attempt: &FixedHash,
+    resolved_input: &TransactionOutput,
+    input_mask: &PrivateKey,
+    recipient: &TariAddress,
+    amount_micro: u64,
+    fee_micro: u64,
+    change: Option<(u64, &PrivateKey)>,
+    tx: &tari_transaction_components::transaction_components::Transaction,
+) -> Option<VaultSweepReview> {
     use tari_common_types::types::CommitmentFactory;
     use tari_crypto::commitment::HomomorphicCommitmentFactory;
     let [input] = tx.body.inputs().as_slice() else {
         return None;
     };
-    let [output] = tx.body.outputs().as_slice() else {
-        return None;
+    let policy_script = policy.script().ok()?;
+    let (output, change_output) = match (tx.body.outputs().as_slice(), change) {
+        ([output], None) => (output, None),
+        ([first, second], Some(_)) => match (first.script == policy_script, second.script == policy_script) {
+            (false, true) => (first, Some(second)),
+            (true, false) => (second, Some(first)),
+            _ => return None,
+        },
+        _ => return None,
     };
     let [kernel] = tx.body.kernels().as_slice() else {
         return None;
@@ -818,20 +856,40 @@ pub fn review_vault_sweep(
     }
     kernel.verify_signature().ok()?;
     let spent = resolved_input.commitment.to_commitment().ok()?;
-    let paid = output.commitment.to_commitment().ok()?;
+    let mut paid = output.commitment.to_commitment().ok()?;
+    let mut change_hash = None;
+    let mut change_amount = 0u64;
+    if let (Some((amount, mask)), Some(change_output)) = (change, change_output) {
+        let factory = CommitmentFactory::default();
+        if amount == 0
+            || *mask == PrivateKey::default()
+            || change_output.commitment
+                != tari_common_types::types::CompressedCommitment::from_commitment(factory.commit_value(mask, amount))
+            || change_output.version != TransactionOutputVersion::get_current_version()
+            || change_output.sender_offset_public_key == Default::default()
+            || !vault_recipient_output_is_plain(change_output)
+        {
+            return None;
+        }
+        paid = &paid + &change_output.commitment.to_commitment().ok()?;
+        change_amount = amount;
+        change_hash = Some(vault_recipient_output_hash(change_output.clone()));
+    }
     let excess = kernel.excess.to_commitment().ok()?;
     let factory = CommitmentFactory::default();
     let offset = factory.commit_value(&tx.offset, 0);
     let fee = factory.commit_value(&PrivateKey::default(), fee_micro);
-    if factory.commit_value(input_mask, amount_micro.checked_add(fee_micro)?) != spent
+    if factory.commit_value(input_mask, amount_micro.checked_add(fee_micro)?.checked_add(change_amount)?) != spent
         || &(&paid - &spent) + &fee != &excess + &offset
     {
         return None;
     }
     let output = vault_recipient_output_hash(output.clone());
+    // No change keeps the original session id format exactly; change is bound in as extra fields.
+    let change_tag = change_hash.map_or_else(String::new, |hash| format!(":change:{change_amount}:{}", hash.to_hex()));
     let digest = crate::hashing::blake2b_256_hex(
         format!(
-            "outruna-vault-sweep-v1:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            "outruna-vault-sweep-v1:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}{}",
             network.as_byte(),
             policy.id().to_hex(),
             attempt.to_hex(),
@@ -844,6 +902,7 @@ pub fn review_vault_sweep(
             output.to_hex(),
             kernel.hash().to_hex(),
             tx.offset.to_hex(),
+            change_tag,
         )
         .as_bytes(),
     );

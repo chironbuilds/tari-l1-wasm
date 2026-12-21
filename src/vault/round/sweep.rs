@@ -33,7 +33,7 @@ use tari_transaction_components::{
     key_manager::{KeyManager, TransactionKeyManagerInterface},
     transaction_components::{
         EncryptedData, MemoField, TransactionInput, TransactionInputVersion, TransactionKernel,
-        TransactionKernelVersion, TransactionOutputVersion,
+        TransactionKernelVersion, TransactionOutputVersion, OutputFeatures,
         memo_field::TxType,
         one_sided::{public_key_to_output_encryption_key, public_key_to_output_spending_key},
     },
@@ -41,7 +41,7 @@ use tari_transaction_components::{
 };
 
 use super::*;
-use crate::wallet::review_vault_sweep;
+use crate::wallet::review_vault_sweep_with_change;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct MaskCommitments {
@@ -64,6 +64,9 @@ pub struct MaskNonces {
     input_mask: PrivateKey,
     output_value: PrivateKey,
     output_mask: PrivateKey,
+    /// Sender-offset secret of the change output, when the sweep has change. Only the coordinator
+    /// holds it; it is needed twice (build the change output, then fix up the script offset).
+    change_offset: Option<PrivateKey>,
 }
 
 impl MaskNonces {
@@ -74,30 +77,47 @@ impl MaskNonces {
             input_mask: PrivateKey::random(&mut rng),
             output_value: PrivateKey::random(&mut rng),
             output_mask: PrivateKey::random(&mut rng),
+            change_offset: None,
         }
+    }
+
+    pub fn fresh_with_change() -> Self {
+        let mut nonces = Self::fresh();
+        nonces.change_offset = Some(PrivateKey::random(&mut rand::rng()));
+        nonces
+    }
+
+    pub fn change_offset(&self) -> Option<&PrivateKey> {
+        self.change_offset.as_ref()
     }
 
     /// The four secret nonces, hex encoded. They are secret to the signing group: anyone who holds
     /// them together with the input mask can finish this one session, and nobody else can.
-    pub fn to_hex(&self) -> [String; 4] {
-        [
+    pub fn to_hex(&self) -> Vec<String> {
+        let mut parts = vec![
             self.input_value.to_hex(),
             self.input_mask.to_hex(),
             self.output_value.to_hex(),
             self.output_mask.to_hex(),
-        ]
+        ];
+        parts.extend(self.change_offset.as_ref().map(|offset| offset.to_hex()));
+        parts
     }
 
     pub fn from_hex(parts: &[String]) -> Option<Self> {
-        let [input_value, input_mask, output_value, output_mask] = parts else {
-            return None;
-        };
         let parse = |hex: &String| (hex.len() == 64).then(|| PrivateKey::from_hex(hex).ok()).flatten();
+        let (core, change) = match parts {
+            [a, b, c, d] => ([a, b, c, d], None),
+            [a, b, c, d, e] => ([a, b, c, d], Some(parse(e).filter(|key| *key != PrivateKey::default())?)),
+            _ => return None,
+        };
+        let [input_value, input_mask, output_value, output_mask] = core;
         Some(Self {
             input_value: parse(input_value)?,
             input_mask: parse(input_mask)?,
             output_value: parse(output_value)?,
             output_mask: parse(output_mask)?,
+            change_offset: change,
         })
     }
 
@@ -180,8 +200,89 @@ impl VaultRound {
         reveals: &[VaultReveal],
         input_mask: &PrivateKey,
     ) -> Option<Transaction> {
+        self.propose_with_change(commitments, reveals, input_mask, None)
+    }
+
+    /// `change_offset` is the coordinator's change-output sender-offset secret; it must be given
+    /// exactly when this round has change.
+    pub fn propose_with_change(
+        &self,
+        commitments: &[VaultCommitment],
+        reveals: &[VaultReveal],
+        input_mask: &PrivateKey,
+        change_offset: Option<&PrivateKey>,
+    ) -> Option<Transaction> {
+        if self.change.is_some() != change_offset.is_some() {
+            return None;
+        }
         let offset = self.verify_reveals(commitments, reveals)?;
-        self.build_proposal(offset, &shared_secret(reveals)?, input_mask)
+        self.build_proposal(offset, &shared_secret(reveals)?, input_mask, change_offset)
+    }
+
+    /// The change output: locked to the vault policy script, opening to `change.amount` under the
+    /// session's change mask, with a complete metadata signature made by the coordinator alone.
+    fn build_change_output(&self, change: &ChangeTerms, sender_offset: &PrivateKey) -> Option<TransactionOutput> {
+        let factory = CommitmentFactory::default();
+        let mut rng = rand::rng();
+        let key_manager = KeyManager::new_random().ok()?;
+        let mask_id = key_manager.create_encrypted_key(change.mask.clone(), None).ok()?;
+        let commitment =
+            CompressedCommitment::from_commitment(factory.commit_value(&change.mask, change.amount));
+        let range_proof = key_manager.construct_range_proof(&mask_id, change.amount, 0).ok()?;
+        // Nobody needs to recover the change from the chain: every member holds the mask through
+        // the session. A throwaway encryption key keeps the output well-formed.
+        let encrypted_data = EncryptedData::encrypt_data(
+            &PrivateKey::random(&mut rng),
+            &commitment,
+            change.amount.into(),
+            &change.mask,
+            MemoField::new_empty(),
+        )
+        .ok()?;
+        let script = self.policy.script().ok()?;
+        let version = TransactionOutputVersion::get_current_version();
+        let features = OutputFeatures::default();
+        let covenant = Default::default();
+        let sender_offset_public = CompressedPublicKey::from_secret_key(sender_offset);
+        let r_value = PrivateKey::random(&mut rng);
+        let r_mask = PrivateKey::random(&mut rng);
+        let r_offset = PrivateKey::random(&mut rng);
+        let ephemeral_commitment = CompressedCommitment::from_commitment(factory.commit(&r_mask, &r_value));
+        let ephemeral_pubkey = CompressedPublicKey::from_secret_key(&r_offset);
+        let challenge = TransactionOutput::build_metadata_signature_challenge(
+            version,
+            &script,
+            &features,
+            &sender_offset_public,
+            &ephemeral_commitment,
+            &ephemeral_pubkey,
+            &commitment,
+            &covenant,
+            &encrypted_data,
+            MicroMinotari::zero(),
+        );
+        let signature = UncompressedComAndPubSignature::sign(
+            &PrivateKey::from(change.amount),
+            &change.mask,
+            sender_offset,
+            &r_value,
+            &r_mask,
+            &r_offset,
+            &challenge,
+            &factory,
+        )
+        .ok()?;
+        Some(TransactionOutput::new_current_version(
+            features,
+            commitment,
+            Some(range_proof),
+            script,
+            sender_offset_public,
+            ComAndPubSignature::new_from_capk_signature(signature),
+            covenant,
+            encrypted_data,
+            MicroMinotari::zero(),
+        ))
     }
 
     fn build_proposal(
@@ -189,12 +290,13 @@ impl VaultRound {
         offset: UncompressedPublicKey,
         dh: &CompressedPublicKey,
         input_mask: &PrivateKey,
+        change_offset: Option<&PrivateKey>,
     ) -> Option<Transaction> {
         let output_mask = public_key_to_output_spending_key(dh).ok()?;
         let encryption_key = public_key_to_output_encryption_key(dh).ok()?;
         let factory = CommitmentFactory::default();
         if CompressedCommitment::from_commitment(
-            factory.commit_value(input_mask, self.amount.checked_add(self.fee)?),
+            factory.commit_value(input_mask, self.input_value()),
         ) != self.input.commitment
         {
             return None;
@@ -236,9 +338,18 @@ impl VaultRound {
             encrypted_data,
             MicroMinotari::zero(),
         );
+        let change_output = match (self.change(), change_offset) {
+            (Some(change), Some(sender_offset)) => Some((change, self.build_change_output(change, sender_offset)?)),
+            (None, None) => None,
+            _ => return None,
+        };
         let mut rng = rand::rng();
         let kernel_offset = PrivateKey::random(&mut rng);
-        let excess = &(&output_mask - input_mask) - &kernel_offset;
+        let mut output_masks = output_mask.clone();
+        if let Some((change, _)) = &change_output {
+            output_masks = &output_masks + &change.mask;
+        }
+        let excess = &(&output_masks - input_mask) - &kernel_offset;
         let excess_pub = CompressedPublicKey::from_secret_key(&excess);
         let nonce = PrivateKey::random(&mut rng);
         let challenge = TransactionKernel::build_kernel_signature_challenge(
@@ -265,13 +376,13 @@ impl VaultRound {
             Default::default(),
         );
         input.add_output_data(self.input.clone());
-        Some(Transaction::new(
-            vec![input],
-            vec![output],
-            vec![kernel],
-            kernel_offset,
-            PrivateKey::default(),
-        ))
+        let mut outputs = vec![output];
+        outputs.extend(change_output.map(|(_, change)| change));
+        let mut transaction = Transaction::new(vec![input], outputs, vec![kernel], kernel_offset, PrivateKey::default());
+        // Outputs are ordered by commitment, which neither the metadata signature nor the script
+        // offset (both filled in at finalize) can change.
+        transaction.body.sort();
+        Some(transaction)
     }
 
     pub(super) fn verify_proposal(
@@ -283,9 +394,7 @@ impl VaultRound {
         receipt: &WalletMessageSchnorrSignature,
     ) -> Option<VaultSweepReview> {
         let offset = self.verify_reveals(commitments, reveals)?;
-        let [output] = proposal.body.outputs().as_slice() else {
-            return None;
-        };
+        let (output, _) = self.split_outputs(proposal)?;
         if CompressedPublicKey::new_from_pk(offset) != output.sender_offset_public_key {
             return None;
         }
@@ -324,7 +433,7 @@ impl VaultRound {
         proposal: &Transaction,
         input_mask: &PrivateKey,
     ) -> Option<VaultSweepReview> {
-        review_vault_sweep(
+        review_vault_sweep_with_change(
             &self.policy,
             &self.quorum,
             &self.attempt,
@@ -333,6 +442,7 @@ impl VaultRound {
             &self.recipient,
             self.amount,
             self.fee,
+            self.change.as_ref().map(|change| (change.amount, &change.mask)),
             proposal,
         )
     }
@@ -346,9 +456,7 @@ impl VaultRound {
         let [input] = proposal.body.inputs().as_slice() else {
             return None;
         };
-        let [output] = proposal.body.outputs().as_slice() else {
-            return None;
-        };
+        let (output, _) = self.split_outputs(proposal)?;
         if input.version != TransactionInputVersion::get_current_version()
             || output.version != TransactionOutputVersion::get_current_version()
         {
@@ -413,6 +521,16 @@ impl VaultRound {
         if nonces.commitments() != self.masks {
             return None;
         }
+        // The change sender-offset must be exactly the one the proposal's change output was built with.
+        match (self.split_outputs(&proposal)?.1, nonces.change_offset()) {
+            (None, None) => {},
+            (Some(change), Some(offset)) => {
+                if CompressedPublicKey::from_secret_key(offset) != change.sender_offset_public_key {
+                    return None;
+                }
+            },
+            _ => return None,
+        }
         let challenges = self.challenges(&proposal, reveals, gates)?;
         let approval = challenges.approval_digest(&self.context, review.session_id());
         if partials.len() != self.quorum.len() {
@@ -461,10 +579,11 @@ impl VaultRound {
         challenges: Challenges,
     ) -> Option<Transaction> {
         let output_mask = public_key_to_output_spending_key(&shared_secret(reveals)?).ok()?;
+        let recipient_commitment = self.split_outputs(&proposal)?.0.commitment.clone();
         let factory = CommitmentFactory::default();
         let zero = PrivateKey::default();
         let mut input_signature = UncompressedComAndPubSignature::sign(
-            &PrivateKey::from(self.amount.checked_add(self.fee)?),
+            &PrivateKey::from(self.input_value()),
             input_mask,
             &zero,
             &nonces.input_value,
@@ -491,18 +610,22 @@ impl VaultRound {
             output_signature = &output_signature + &partial.metadata.to_schnorr_signature().ok()?;
             script_offset = &script_offset + &partial.paired_offset;
         }
+        // script_offset = (sum of input script keys) - (sum of every output's sender offset). The
+        // signers' paired offsets already carry the recipient output's; the change output's belongs to
+        // the coordinator.
+        if let Some(change_offset) = nonces.change_offset() {
+            script_offset = &script_offset - change_offset;
+        }
         proposal.script_offset = script_offset;
-        let (inputs, outputs) = proposal.body.inputs_mut_with_outputs();
+        let (inputs, _) = proposal.body.inputs_mut_with_outputs();
         let [input] = inputs else { return None };
-        let [output] = outputs else { return None };
         input.add_output_data(self.input.clone());
         input.input_data = challenges.stack;
         input.script_signature = ComAndPubSignature::new_from_capk_signature(input_signature);
-        let commitment = output.commitment.clone();
         proposal
             .body
             .update_metadata_signature(
-                &commitment,
+                &recipient_commitment,
                 ComAndPubSignature::new_from_capk_signature(output_signature),
             )
             .ok()?;
