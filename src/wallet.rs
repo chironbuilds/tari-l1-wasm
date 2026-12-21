@@ -940,11 +940,12 @@ pub fn verify_vault_recipient_confirmation(
     let session = FixedHash::from_hex(session_id_hex).map_err(|e| js_err("invalid session", e))?;
     let output =
         FixedHash::from_hex(output_hash_hex).map_err(|e| js_err("invalid output hash", e))?;
-    let nonce = CompressedPublicKey::from_hex(nonce_hex)
-        .map_err(|e| js_err("invalid nonce", e))?
-        .to_public_key()
-        .map_err(|e| js_err("invalid nonce", e))?;
-    let scalar = PrivateKey::from_hex(signature_hex).map_err(|e| js_err("invalid signature", e))?;
+    let Ok(nonce) = CompressedPublicKey::from_hex(nonce_hex).map_err(|_| ()).and_then(|k| k.to_public_key().map_err(|_| ())) else {
+        return Ok(false);
+    };
+    let Ok(scalar) = PrivateKey::from_hex(signature_hex) else {
+        return Ok(false);
+    };
     Ok(verify_vault_receipt(
         &address,
         &session,
@@ -1707,4 +1708,167 @@ impl WasmSignedTransaction {
         crate::wire::submit_transaction_request_bytes(&self.transaction)
             .map_err(|e| JsValue::from_str(&e))
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Vault membership by address key
+//
+// A shared-vault member is identified by their wallet address, not by a secret handed out by the
+// vault's creator. Three things follow from the address key alone:
+//   * items: a member signs what they publish with `signVaultMember("item", ...)`, so a relay or a
+//     fellow member cannot put words in their mouth; checked with `verifyVaultMember`;
+//   * binding: a member signs the vault signing key they generated, so nobody else (the creator
+//     included) can put a key of their choosing in that member's slot (`"bind"`);
+//   * key delivery: the vault's sealing key travels encrypted to the member's address key
+//     (`vaultWrapSecret` by the sender, `vaultUnwrapSecret` by the member), never in a link.
+// Every message is domain-separated and carries the network, so a signature made for one purpose
+// or network is worthless for another.
+// ---------------------------------------------------------------------------------------------
+
+const MEMBER_PURPOSES: [&str; 2] = ["item", "bind"];
+
+pub(crate) fn vault_member_message(network: Network, purpose: &str, message: &str) -> Option<String> {
+    (MEMBER_PURPOSES.contains(&purpose) && !message.is_empty() && message.len() <= 1024 && message.is_ascii())
+        .then(|| format!("outruna-vault-member-v1:{}:{purpose}:{message}", network.as_byte()))
+}
+
+fn vault_wrap_key(point: &tari_crypto::ristretto::RistrettoPublicKey, context: &str) -> String {
+    use tari_utilities::ByteArray as _;
+    let mut data = format!("outruna-vault-wrap-v1:{context}:").into_bytes();
+    data.extend_from_slice(point.as_bytes());
+    crate::hashing::blake2b_256_hex(&data)
+}
+
+impl WasmWallet {
+    /// The member's signing key for one vault, calculated from the wallet's spend key and the vault id
+    /// with a one-way, domain-separated hash. The same wallet always gets the same key back (so a
+    /// restored seed restores membership), different vaults get unrelated keys, and the spend key
+    /// itself is never used to sign a vault round. Never exposed to JS; the signer is built inside.
+    pub(crate) fn derive_vault_signing_key(&self, vault_id_hex: &str) -> Result<PrivateKey, String> {
+        self.derive_vault_scalar(b"outruna-vault-signer-v1", vault_id_hex)
+    }
+
+    fn derive_vault_scalar(&self, domain: &[u8], vault_id_hex: &str) -> Result<PrivateKey, String> {
+        use tari_transaction_components::key_manager::SecretTransactionKeyManagerInterface;
+        use blake2::{digest::consts::U64, Blake2b, Digest};
+        use tari_crypto::keys::SecretKey as _;
+        if self.is_view_only() || vault_id_hex.is_empty() || vault_id_hex.len() > 128 || !vault_id_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("cannot derive a vault key".to_string());
+        }
+        let spend = self.key_manager.get_spend_key();
+        let secret = self.key_manager.get_private_key(&spend.key_id).map_err(|e| format!("spend key unavailable: {e}"))?;
+        let mut hasher = Blake2b::<U64>::new();
+        hasher.update(domain);
+        hasher.update([self.network.as_byte()]);
+        hasher.update(secret.as_bytes());
+        hasher.update(vault_id_hex.to_ascii_lowercase().as_bytes());
+        let key = PrivateKey::from_uniform_bytes(&hasher.finalize()).map_err(|_| "key derivation failed".to_string())?;
+        if key == PrivateKey::default() {
+            return Err("key derivation failed".to_string());
+        }
+        Ok(key)
+    }
+}
+
+#[wasm_bindgen]
+impl WasmWallet {
+    /// The member's relay write token for one vault (32 bytes, hex), calculated from the wallet seed
+    /// and the vault id. The relay stores only its hash, so it is never handed out and can always be
+    /// re-created from the seed.
+    #[wasm_bindgen(js_name = vaultRelayToken)]
+    pub fn vault_relay_token(&self, vault_id_hex: &str) -> Result<String, JsValue> {
+        let scalar = self
+            .derive_vault_scalar(b"outruna-vault-relay-token-v1", vault_id_hex)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(scalar.to_hex())
+    }
+
+    /// Signs a vault membership message (`purpose` is `item` or `bind`) with the wallet's spend key.
+    #[wasm_bindgen(js_name = signVaultMember)]
+    pub fn sign_vault_member(&self, purpose: &str, message: &str) -> Result<String, JsValue> {
+        if self.is_view_only() {
+            return Err(JsValue::from_str("view-only wallet cannot sign"));
+        }
+        let text = vault_member_message(self.network, purpose, message)
+            .ok_or_else(|| JsValue::from_str("invalid membership message"))?;
+        let signature = self
+            .key_manager
+            .sign_message_with_spend_key(text.as_bytes(), None)
+            .map_err(|e| js_err("membership signature failed", e))?;
+        Ok(serde_json::json!({
+            "nonceHex": signature.get_public_nonce().to_hex(),
+            "signatureHex": signature.get_signature().to_hex(),
+        })
+        .to_string())
+    }
+
+    /// The shared secret for a payload someone encrypted to this wallet's address with
+    /// `vaultWrapSecret`. `ephemeral_pub_hex` is the sender's one-time public key.
+    #[wasm_bindgen(js_name = vaultUnwrapSecret)]
+    pub fn vault_unwrap_secret(&self, ephemeral_pub_hex: &str, context: &str) -> Result<String, JsValue> {
+        use tari_transaction_components::key_manager::SecretTransactionKeyManagerInterface;
+        if self.is_view_only() || context.is_empty() || context.len() > 256 {
+            return Err(JsValue::from_str("cannot unwrap"));
+        }
+        let ephemeral = CompressedPublicKey::from_hex(ephemeral_pub_hex)
+            .map_err(|e| js_err("invalid ephemeral key", e))?
+            .to_public_key()
+            .map_err(|e| js_err("invalid ephemeral key", e))?;
+        let spend = self.key_manager.get_spend_key();
+        let secret = self
+            .key_manager
+            .get_private_key(&spend.key_id)
+            .map_err(|e| js_err("spend key unavailable", e))?;
+        Ok(vault_wrap_key(&(&ephemeral * &secret), context))
+    }
+}
+
+/// Checks a signature made with `signVaultMember` against an address.
+#[wasm_bindgen(js_name = verifyVaultMember)]
+pub fn verify_vault_member(
+    address: &str,
+    purpose: &str,
+    message: &str,
+    nonce_hex: &str,
+    signature_hex: &str,
+) -> Result<bool, JsValue> {
+    if address.len() > 512 || nonce_hex.len() != 64 || signature_hex.len() != 64 {
+        return Ok(false);
+    }
+    let address = TariAddress::from_base58(address).map_err(|e| js_err("invalid address", e))?;
+    let Some(text) = vault_member_message(address.network(), purpose, message) else {
+        return Ok(false);
+    };
+    let Ok(public) = address.public_spend_key().to_public_key() else {
+        return Ok(false);
+    };
+    let nonce = CompressedPublicKey::from_hex(nonce_hex)
+        .map_err(|e| js_err("invalid nonce", e))?
+        .to_public_key()
+        .map_err(|e| js_err("invalid nonce", e))?;
+    let scalar = PrivateKey::from_hex(signature_hex).map_err(|e| js_err("invalid signature", e))?;
+    let signature = WalletMessageSchnorrSignature::new(nonce, scalar);
+    Ok(*signature.get_public_nonce() != Default::default() && signature.verify(&public, text.as_bytes()))
+}
+
+/// Encrypts to an address: returns `{ephemeralPubHex, sharedHex}`. `sharedHex` is a 256-bit secret
+/// only the sender and the address's wallet can compute; use it as a symmetric key for the payload.
+#[wasm_bindgen(js_name = vaultWrapSecret)]
+pub fn vault_wrap_secret(address: &str, context: &str) -> Result<String, JsValue> {
+    use tari_crypto::keys::{PublicKey as _, SecretKey as _};
+    if address.len() > 512 || context.is_empty() || context.len() > 256 {
+        return Err(JsValue::from_str("invalid wrap request"));
+    }
+    let address = TariAddress::from_base58(address).map_err(|e| js_err("invalid address", e))?;
+    let recipient = address
+        .public_spend_key()
+        .to_public_key()
+        .map_err(|e| js_err("invalid address key", e))?;
+    let ephemeral = PrivateKey::random(&mut rand::rng());
+    let ephemeral_pub = tari_crypto::ristretto::RistrettoPublicKey::from_secret_key(&ephemeral);
+    Ok(serde_json::json!({
+        "ephemeralPubHex": CompressedPublicKey::new_from_pk(ephemeral_pub).to_hex(),
+        "sharedHex": vault_wrap_key(&(&recipient * &ephemeral), context),
+    })
+    .to_string())
 }

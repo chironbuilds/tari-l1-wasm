@@ -759,3 +759,7 @@ mod mn;
 
 #[path = "change.rs"]
 mod change;
+#[path = "waive.rs"]
+mod waive;
+#[path = "member.rs"]
+mod member;

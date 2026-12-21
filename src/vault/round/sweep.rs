@@ -391,7 +391,7 @@ impl VaultRound {
         reveals: &[VaultReveal],
         proposal: &Transaction,
         input_mask: &PrivateKey,
-        receipt: &WalletMessageSchnorrSignature,
+        receipt: Option<&WalletMessageSchnorrSignature>,
     ) -> Option<VaultSweepReview> {
         let offset = self.verify_reveals(commitments, reveals)?;
         let (output, _) = self.split_outputs(proposal)?;
@@ -425,7 +425,11 @@ impl VaultRound {
             return None;
         }
         let review = self.review(proposal, input_mask)?;
-        review.verify_recipient(receipt).then_some(review)
+        match receipt {
+            Some(receipt) => review.verify_recipient(receipt).then_some(review),
+            // No receipt is acceptable only for a round that said so up front.
+            None => self.receipt_waived.then_some(review),
+        }
     }
 
     pub fn review(
@@ -512,6 +516,21 @@ impl VaultRound {
         proposal: Transaction,
         input_mask: &PrivateKey,
         receipt: &WalletMessageSchnorrSignature,
+        gates: &[CompressedCheckSigSchnorrSignature],
+        partials: &[VaultPartial],
+        nonces: &MaskNonces,
+        height: u64,
+    ) -> Option<Transaction> {
+        self.finalize_optional(commitments, reveals, proposal, input_mask, Some(receipt), gates, partials, nonces, height)
+    }
+
+    pub fn finalize_optional(
+        &self,
+        commitments: &[VaultCommitment],
+        reveals: &[VaultReveal],
+        proposal: Transaction,
+        input_mask: &PrivateKey,
+        receipt: Option<&WalletMessageSchnorrSignature>,
         gates: &[CompressedCheckSigSchnorrSignature],
         partials: &[VaultPartial],
         nonces: &MaskNonces,

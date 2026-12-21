@@ -438,6 +438,7 @@ struct SessionFields {
     amount: u64,
     fee: u64,
     change: Option<ChangeTerms>,
+    receipt_waived: bool,
     masks: MaskCommitments,
 }
 
@@ -513,6 +514,11 @@ fn session_fields(value: &Value) -> Result<SessionFields, String> {
         }),
         _ => return Err(fail("incomplete change terms")),
     };
+    let receipt_waived = match value.get("receiptWaived") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(fail("invalid receiptWaived")),
+    };
     Ok(SessionFields {
         network,
         policy_id,
@@ -523,6 +529,7 @@ fn session_fields(value: &Value) -> Result<SessionFields, String> {
         amount,
         fee,
         change,
+        receipt_waived,
         masks,
     })
 }
@@ -542,7 +549,7 @@ fn build_round(policy: &VaultPolicy, fields: &SessionFields) -> Result<VaultRoun
     if policy.quorum(&fields.quorum).is_none() {
         return Err(fail("invalid session quorum"));
     }
-    VaultRound::new_with_change(
+    let round = VaultRound::new_with_change(
         policy.clone(),
         fields.quorum.clone(),
         fields.attempt,
@@ -553,7 +560,18 @@ fn build_round(policy: &VaultPolicy, fields: &SessionFields) -> Result<VaultRoun
         fields.change.clone(),
         fields.masks.clone(),
     )
-    .ok_or_else(|| fail("invalid session terms"))
+    .ok_or_else(|| fail("invalid session terms"))?;
+    Ok(if fields.receipt_waived { round.with_receipt_waived() } else { round })
+}
+
+/// An empty or `null` receipt means "none"; anything else must parse as a receipt.
+fn optional_receipt(receipt_json: &str) -> Result<Option<WalletMessageSchnorrSignature>, String> {
+    let trimmed = receipt_json.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_str(trimmed).map_err(|e| js_err("invalid receipt", e))?;
+    Ok(Some(receipt_from_json(&value)?))
 }
 
 fn receipt_from_json(value: &Value) -> Result<WalletMessageSchnorrSignature, String> {
@@ -647,6 +665,24 @@ impl WasmVaultSigner {
         let public = CompressedPublicKey::from_secret_key(&key);
         Ok(WasmVaultSigner {
             network,
+            key,
+            public,
+            policy: None,
+            member: 0,
+            state: SignerState::Idle,
+            cache: ReplayCache::new(),
+            input_mask: None,
+        })
+    }
+
+    /// The signer for this wallet in one vault: the key is calculated from the wallet seed and the
+    /// vault id, so it can always be re-created from the seed (see `WasmWallet`'s derivation).
+    #[wasm_bindgen(js_name = fromWallet)]
+    pub fn from_wallet(wallet: &crate::wallet::WasmWallet, vault_id_hex: &str) -> Result<WasmVaultSigner, String> {
+        let key = wallet.derive_vault_signing_key(vault_id_hex).map_err(|e| fail(&e))?;
+        let public = CompressedPublicKey::from_secret_key(&key);
+        Ok(WasmVaultSigner {
+            network: wallet.network,
             key,
             public,
             policy: None,
@@ -825,9 +861,7 @@ impl WasmVaultSigner {
         self.replay("approve", &request, |this| {
             let proposal: Transaction = serde_json::from_str(proposal_json)
                 .map_err(|e| js_err("invalid proposal", e))?;
-            let receipt: Value =
-                serde_json::from_str(receipt_json).map_err(|e| js_err("invalid receipt", e))?;
-            let receipt = receipt_from_json(&receipt)?;
+            let receipt = optional_receipt(receipt_json)?;
             let reveals = parse_exact(reveals_json, this.require_policy()?.threshold(), "reveals", reveal_from_json)?;
             let input_mask = this
                 .input_mask
@@ -840,7 +874,7 @@ impl WasmVaultSigner {
             };
             // `approve` consumes the revealed state; rejection burns the one-time nonces.
             let approved = revealed
-                .approve(&reveals, &proposal, &input_mask, &receipt)
+                .approve_optional(&reveals, &proposal, &input_mask, receipt.as_ref())
                 .ok_or_else(|| fail("approval rejected"))?;
             let response = check_sig_to_json(&approved.gate_signature()).to_string();
             this.state = SignerState::Approved(approved);
@@ -1011,6 +1045,13 @@ impl WasmVaultAssembler {
         serde_json::to_string(&nonces.to_hex()).map_err(|e| js_err("nonces", e))
     }
 
+    /// Declares that this payment goes ahead without the recipient wallet's receipt. Must be called
+    /// before `sessionJson` is shared; it is part of the session id.
+    #[wasm_bindgen(js_name = waiveReceipt)]
+    pub fn waive_receipt(&mut self) {
+        self.round = self.round.clone().with_receipt_waived();
+    }
+
     /// Session JSON for the signers. Includes only public mask commitments (and, for a sweep with
     /// change, the change amount and mask, which every member of the group needs).
     #[wasm_bindgen(js_name = sessionJson)]
@@ -1031,6 +1072,9 @@ impl WasmVaultAssembler {
         if let Some(change) = self.round.change() {
             session["changeMicro"] = json!(change.amount.to_string());
             session["changeMaskHex"] = json!(change.mask.to_hex());
+        }
+        if self.round.receipt_waived() {
+            session["receiptWaived"] = json!(true);
         }
         Ok(session.to_string())
     }
@@ -1155,10 +1199,7 @@ impl WasmVaultAssembler {
         let result = (|| -> Result<String, String> {
             let proposal: Transaction = serde_json::from_str(proposal_json)
                 .map_err(|e| js_err("invalid proposal", e))?;
-            let receipt = receipt_from_json(
-                &serde_json::from_str::<Value>(receipt_json)
-                    .map_err(|e| js_err("invalid receipt", e))?,
-            )?;
+            let receipt = optional_receipt(receipt_json)?;
             let gates = parse_exact(gates_json, self.policy.threshold(), "gates", check_sig_from_json)?;
             let partials = parse_exact(partials_json, self.policy.threshold(), "partials", partial_from_json)?;
             let reveals = parse_exact(reveals_json, self.policy.threshold(), "reveals", reveal_from_json)?;
@@ -1169,12 +1210,12 @@ impl WasmVaultAssembler {
                 .ok_or_else(|| fail("input mask not imported"))?;
             let tx = self
                 .round
-                .finalize(
+                .finalize_optional(
                     &commitments,
                     &reveals,
                     proposal,
                     input_mask,
-                    &receipt,
+                    receipt.as_ref(),
                     &gates,
                     &partials,
                     self.nonces.as_ref().ok_or_else(|| fail("assembler already finalized"))?,

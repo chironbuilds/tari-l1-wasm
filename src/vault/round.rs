@@ -67,6 +67,9 @@ pub struct VaultRound {
     amount: u64,
     fee: u64,
     change: Option<ChangeTerms>,
+    /// True when the payment deliberately goes ahead without the recipient wallet's receipt. This is
+    /// part of the context, so signers that disagree about it cannot complete a round together.
+    receipt_waived: bool,
     context: FixedHash,
     masks: MaskCommitments,
 }
@@ -149,9 +152,25 @@ impl VaultRound {
             amount,
             fee,
             change,
+            receipt_waived: false,
             context,
             masks,
         })
+    }
+
+    /// Marks the round as not needing the recipient's receipt. The output is still locked to the
+    /// recipient's address and checked by every signer; only the proof that the recipient wallet
+    /// can recover it is dropped. Changes the context, so it must be decided before anyone commits.
+    pub fn with_receipt_waived(mut self) -> Self {
+        if !self.receipt_waived {
+            self.receipt_waived = true;
+            self.context = digest(format!("outruna-vault-round-v1-norcpt:{}", self.context.to_hex()).as_bytes());
+        }
+        self
+    }
+
+    pub fn receipt_waived(&self) -> bool {
+        self.receipt_waived
     }
 
     pub fn change(&self) -> Option<&ChangeTerms> {
@@ -413,6 +432,17 @@ impl RevealedSigner {
         proposal: &Transaction,
         input_mask: &PrivateKey,
         receipt: &WalletMessageSchnorrSignature,
+    ) -> Option<ApprovedSigner> {
+        self.approve_optional(reveals, proposal, input_mask, Some(receipt))
+    }
+
+    /// Like `approve`, but a missing receipt is accepted when (and only when) the round waived it.
+    pub fn approve_optional(
+        self,
+        reveals: &[VaultReveal],
+        proposal: &Transaction,
+        input_mask: &PrivateKey,
+        receipt: Option<&WalletMessageSchnorrSignature>,
     ) -> Option<ApprovedSigner> {
         let review = self.committed.round.verify_proposal(
             &self.commitments,
