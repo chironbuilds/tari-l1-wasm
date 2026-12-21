@@ -124,12 +124,13 @@ async fn stock_localnet_accepts_each_vault_quorum_and_recipient_recovers() {
     let mut client = BaseNodeClient::connect(endpoint.clone()).await.unwrap();
     let mut members = std::array::from_fn::<_, 3, _>(|_| PrivateKey::random(&mut rand::rng()));
     members.sort_by_key(|key| CompressedPublicKey::from_secret_key(key).to_hex());
-    let keys = std::array::from_fn(|i| CompressedPublicKey::from_secret_key(&members[i]));
-    let id = VaultPolicy::enrollment_id(network, &keys);
-    let proofs = std::array::from_fn(|i| {
-        WalletMessageSchnorrSignature::sign(&members[i], id.as_bytes(), &mut rand::rng()).unwrap()
-    });
-    let policy = VaultPolicy::enroll(network, keys, &proofs).unwrap();
+    let keys: Vec<CompressedPublicKey> = members.iter().map(CompressedPublicKey::from_secret_key).collect();
+    let id = VaultPolicy::enrollment_id(network, 2, &keys);
+    let proofs: Vec<_> = members
+        .iter()
+        .map(|m| WalletMessageSchnorrSignature::sign(m, id.as_bytes(), &mut rand::rng()).unwrap())
+        .collect();
+    let policy = VaultPolicy::enroll(network, 2, keys, &proofs).unwrap();
     let tip_before = match block_outputs_opt(&mut client, 1).await {
         Some(_) => {
             let mut h = 1u64;
@@ -207,7 +208,7 @@ async fn stock_localnet_accepts_each_vault_quorum_and_recipient_recovers() {
         rand::fill(&mut attempt);
         let probe = VaultRound::new(
             policy.clone(),
-            [0, 1],
+            vec![0, 1],
             FixedHash::new(attempt),
             vaults[0].clone(),
             destination.clone(),
@@ -219,7 +220,7 @@ async fn stock_localnet_accepts_each_vault_quorum_and_recipient_recovers() {
         assert!(probe.commit(2, members[2].clone()).is_none(), "member 2 is not in quorum [0,1]");
     }
 
-    for (index, (input, pair)) in vaults.iter().zip([[0, 1], [0, 2], [1, 2]]).enumerate() {
+    for (index, (input, pair)) in vaults.iter().zip([[0usize, 1], [0, 2], [1, 2]]).enumerate() {
         let (mask, value, _, _) = miner
             .try_output_key_recovery(
                 &input.commitment,
@@ -236,7 +237,7 @@ async fn stock_localnet_accepts_each_vault_quorum_and_recipient_recovers() {
         let amount = VAULT_VALUE - SWEEP_FEE;
         let round = VaultRound::new(
             policy.clone(),
-            pair,
+            pair.to_vec(),
             FixedHash::new(attempt),
             input.clone(),
             destination.clone(),
@@ -247,10 +248,10 @@ async fn stock_localnet_accepts_each_vault_quorum_and_recipient_recovers() {
         .unwrap();
         let first = round.commit(pair[0], members[pair[0]].clone()).unwrap();
         let second = round.commit(pair[1], members[pair[1]].clone()).unwrap();
-        let commitments = [first.commitment(), second.commitment()];
+        let commitments = vec![first.commitment(), second.commitment()];
         let first = first.reveal(commitments.clone()).unwrap();
         let second = second.reveal(commitments.clone()).unwrap();
-        let reveals = [first.public_shares(), second.public_shares()];
+        let reveals = vec![first.public_shares(), second.public_shares()];
         let candidate = round.propose(&commitments, &reveals, &input_mask).unwrap();
         let review = round.review(&candidate, &input_mask).unwrap();
         let receipt: serde_json::Value = serde_json::from_str(
@@ -274,8 +275,8 @@ async fn stock_localnet_accepts_each_vault_quorum_and_recipient_recovers() {
         let second = second
             .approve(&reveals, &candidate, &input_mask, &receipt)
             .unwrap();
-        let gates = [first.gate_signature(), second.gate_signature()];
-        let partials = [first.sign(&gates).unwrap(), second.sign(&gates).unwrap()];
+        let gates = vec![first.gate_signature(), second.gate_signature()];
+        let partials = vec![first.sign(&gates).unwrap(), second.sign(&gates).unwrap()];
         let height = tip_before + 16 + index as u64;
         let finalized = round
             .finalize(
@@ -286,7 +287,7 @@ async fn stock_localnet_accepts_each_vault_quorum_and_recipient_recovers() {
                 &receipt,
                 &gates,
                 &partials,
-                nonces,
+                &nonces,
                 height,
             )
             .unwrap();

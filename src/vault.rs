@@ -36,37 +36,59 @@ use tari_utilities::{ByteArray, hex::Hex};
 
 use crate::hashing::blake2b_256_hex;
 
+/// Largest supported member count. Quorum validation enumerates every threshold-sized subset
+/// (at most C(12,6) = 924), and every member key sits in the output script on chain.
+pub const MAX_VAULT_MEMBERS: usize = 12;
+
 #[derive(Clone)]
 pub struct VaultPolicy {
     network: Network,
-    members: [CompressedPublicKey; 3],
+    threshold: usize,
+    members: Vec<CompressedPublicKey>,
     id: FixedHash,
 }
 
 impl VaultPolicy {
-    pub fn enrollment_id(network: Network, members: &[CompressedPublicKey; 3]) -> FixedHash {
+    pub fn enrollment_id(
+        network: Network,
+        threshold: usize,
+        members: &[CompressedPublicKey],
+    ) -> FixedHash {
+        let list = members
+            .iter()
+            .map(|member| member.to_hex())
+            .collect::<Vec<_>>()
+            .join(":");
         let message = format!(
-            "outruna-tari-vault-policy-v1:{}:2:3:{}:{}:{}",
+            "outruna-tari-vault-policy-v1:{}:{}:{}:{}",
             network.as_byte(),
-            members[0].to_hex(),
-            members[1].to_hex(),
-            members[2].to_hex()
+            threshold,
+            members.len(),
+            list
         );
         FixedHash::from_hex(&blake2b_256_hex(message.as_bytes())).expect("32-byte digest")
     }
 
+    /// Builds a `threshold`-of-`members.len()` policy. Every member must prove possession of its
+    /// key over the policy id (blocks rogue-key attacks), keys must be strictly ascending, and
+    /// every possible quorum must aggregate to a non-identity key.
     pub fn enroll(
         network: Network,
-        members: [CompressedPublicKey; 3],
-        proofs: &[WalletMessageSchnorrSignature; 3],
+        threshold: usize,
+        members: Vec<CompressedPublicKey>,
+        proofs: &[WalletMessageSchnorrSignature],
     ) -> Option<Self> {
+        let n = members.len();
+        if threshold < 2 || threshold > n || n > MAX_VAULT_MEMBERS || proofs.len() != n {
+            return None;
+        }
         if !members
             .windows(2)
             .all(|pair| pair[0].as_bytes() < pair[1].as_bytes())
         {
             return None;
         }
-        let id = Self::enrollment_id(network, &members);
+        let id = Self::enrollment_id(network, threshold, &members);
         for (member, proof) in members.iter().zip(proofs) {
             let key = member.to_public_key().ok()?;
             if key == Default::default()
@@ -78,11 +100,16 @@ impl VaultPolicy {
         }
         let policy = Self {
             network,
+            threshold,
             members,
             id,
         };
-        for pair in [[0, 1], [0, 2], [1, 2]] {
-            policy.quorum(pair)?;
+        for mask in 0u32..(1u32 << n) {
+            if mask.count_ones() as usize != threshold {
+                continue;
+            }
+            let quorum: Vec<usize> = (0..n).filter(|i| mask & (1 << i) != 0).collect();
+            policy.quorum(&quorum)?;
         }
         Some(policy)
     }
@@ -95,26 +122,32 @@ impl VaultPolicy {
         &self.id
     }
 
-    pub fn members(&self) -> &[CompressedPublicKey; 3] {
+    pub fn threshold(&self) -> usize {
+        self.threshold
+    }
+
+    pub fn members(&self) -> &[CompressedPublicKey] {
         &self.members
     }
 
-    pub fn quorum(&self, pair: [usize; 2]) -> Option<CompressedPublicKey> {
-        let [first, second] = pair;
-        if first >= second {
+    /// The aggregate key of a quorum: member indexes strictly ascending, exactly `threshold` of
+    /// them, and a non-identity sum.
+    pub fn quorum(&self, set: &[usize]) -> Option<CompressedPublicKey> {
+        if set.len() != self.threshold || !set.windows(2).all(|pair| pair[0] < pair[1]) {
             return None;
         }
-        let first = self.members.get(first)?.to_public_key().ok()?;
-        let second = self.members.get(second)?.to_public_key().ok()?;
-        let key = first + second;
+        let mut key = UncompressedPublicKey::default();
+        for index in set {
+            key = key + self.members.get(*index)?.to_public_key().ok()?;
+        }
         (key != Default::default()).then(|| CompressedPublicKey::new_from_pk(key))
     }
 
     pub fn script(&self) -> Result<TariScript, tari_script::ScriptError> {
         TariScript::new(vec![Opcode::CheckMultiSigVerifyAggregatePubKey(
-            2,
-            3,
-            self.members.to_vec(),
+            self.threshold as u8,
+            self.members.len() as u8,
+            self.members.clone(),
             Box::new(self.id.into_array()),
         )])
     }

@@ -59,12 +59,13 @@ fn independent_signers_complete_sweep_and_reject_coordinator_redirect() {
         TariAddress::from_base58(&recipient_wallet.get_address().unwrap().to_base58()).unwrap();
     let mut members = std::array::from_fn::<_, 3, _>(|_| PrivateKey::random(&mut rand::rng()));
     members.sort_by_key(|key| CompressedPublicKey::from_secret_key(key).to_hex());
-    let public = std::array::from_fn(|i| CompressedPublicKey::from_secret_key(&members[i]));
-    let id = VaultPolicy::enrollment_id(network, &public);
-    let proofs = std::array::from_fn(|i| {
-        WalletMessageSchnorrSignature::sign(&members[i], id.as_bytes(), &mut rand::rng()).unwrap()
-    });
-    let policy = VaultPolicy::enroll(network, public, &proofs).unwrap();
+    let public: Vec<CompressedPublicKey> = members.iter().map(CompressedPublicKey::from_secret_key).collect();
+    let id = VaultPolicy::enrollment_id(network, 2, &public);
+    let proofs: Vec<_> = members
+        .iter()
+        .map(|m| WalletMessageSchnorrSignature::sign(m, id.as_bytes(), &mut rand::rng()).unwrap())
+        .collect();
+    let policy = VaultPolicy::enroll(network, 2, public, &proofs).unwrap();
     let funding = KeyManager::new_random().unwrap();
     let funding_output = create_self_utxo_impl(&funding, 5_000_000).unwrap();
     let input_mask = funding
@@ -74,7 +75,7 @@ fn independent_signers_complete_sweep_and_reject_coordinator_redirect() {
     input.script = policy.script().unwrap();
 
     for (attempt, (pair, amount, fee)) in [
-        ([0, 1], 4_999_000, 1000),
+        ([0usize, 1], 4_999_000, 1000),
         ([0, 2], 4_999_000, 1000),
         ([1, 2], 4_999_000, 1000),
         ([0, 1], 4_998_000, 2000),
@@ -86,7 +87,7 @@ fn independent_signers_complete_sweep_and_reject_coordinator_redirect() {
         let context = FixedHash::new([attempt as u8 + 1; 32]);
         let round = VaultRound::new(
             policy.clone(),
-            pair,
+            pair.to_vec(),
             context,
             input.clone(),
             recipient.clone(),
@@ -98,10 +99,10 @@ fn independent_signers_complete_sweep_and_reject_coordinator_redirect() {
         let first = round.commit(pair[0], members[pair[0]].clone()).unwrap();
         let second = round.commit(pair[1], members[pair[1]].clone()).unwrap();
         assert!(round.commit(pair[0], members[pair[1]].clone()).is_none());
-        let commitments = [first.commitment(), second.commitment()];
+        let commitments = vec![first.commitment(), second.commitment()];
         let first = first.reveal(commitments.clone()).unwrap();
         let second = second.reveal(commitments.clone()).unwrap();
-        let reveals = [first.public_shares(), second.public_shares()];
+        let reveals = vec![first.public_shares(), second.public_shares()];
         let coordinator = &first.committed;
         let coordinator_key = coordinator.key.clone();
         let coordinator_offset = coordinator.sender_offset.clone();
@@ -132,12 +133,12 @@ fn independent_signers_complete_sweep_and_reject_coordinator_redirect() {
             .approve(&reveals, &proposal, &input_mask, &recovery)
             .unwrap();
         assert_eq!(first.session_id(), second.session_id());
-        let gates = [first.gate_signature(), second.gate_signature()];
-        let partials = [first.sign(&gates).unwrap(), second.sign(&gates).unwrap()];
+        let gates = vec![first.gate_signature(), second.gate_signature()];
+        let partials = vec![first.sign(&gates).unwrap(), second.sign(&gates).unwrap()];
         if attempt == 0 {
             let other = VaultRound::new(
                 policy.clone(),
-                pair,
+                pair.to_vec(),
                 FixedHash::new([9; 32]),
                 input.clone(),
                 recipient.clone(),

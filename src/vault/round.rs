@@ -47,7 +47,7 @@ pub const MAX_VAULT_FEE_MICRO: u64 = 1_000_000;
 #[derive(Clone)]
 pub struct VaultRound {
     policy: VaultPolicy,
-    quorum: [usize; 2],
+    quorum: Vec<usize>,
     attempt: FixedHash,
     input: TransactionOutput,
     recipient: TariAddress,
@@ -60,7 +60,7 @@ pub struct VaultRound {
 impl VaultRound {
     pub fn new(
         policy: VaultPolicy,
-        quorum: [usize; 2],
+        quorum: Vec<usize>,
         attempt: FixedHash,
         input: TransactionOutput,
         recipient: TariAddress,
@@ -68,7 +68,7 @@ impl VaultRound {
         fee: u64,
         masks: MaskCommitments,
     ) -> Option<Self> {
-        policy.quorum(quorum)?;
+        policy.quorum(&quorum)?;
         if attempt == FixedHash::zero()
             || !policy.matches_output(&input)
             || !valid_vault_recipient(&recipient, policy.network())
@@ -85,10 +85,9 @@ impl VaultRound {
         }
         let context = digest(
             format!(
-                "outruna-vault-round-v1:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+                "outruna-vault-round-v1:{}:{}:{}:{}:{}:{}:{}:{}:{}",
                 policy.id().to_hex(),
-                quorum[0],
-                quorum[1],
+                quorum.iter().map(|index| index.to_string()).collect::<Vec<_>>().join(","),
                 attempt.to_hex(),
                 input.hash().to_hex(),
                 recipient.to_base58(),
@@ -120,8 +119,8 @@ impl VaultRound {
         &self.policy
     }
 
-    pub fn quorum_pair(&self) -> [usize; 2] {
-        self.quorum
+    pub fn quorum(&self) -> &[usize] {
+        &self.quorum
     }
 
     pub fn attempt(&self) -> &FixedHash {
@@ -200,11 +199,14 @@ impl VaultRound {
 
     fn verify_reveals(
         &self,
-        commitments: &[VaultCommitment; 2],
-        reveals: &[VaultReveal; 2],
+        commitments: &[VaultCommitment],
+        reveals: &[VaultReveal],
     ) -> Option<UncompressedPublicKey> {
         let view = self.recipient.public_view_key()?.to_public_key().ok()?;
-        let [first, second] = reveals;
+        let m = self.quorum.len();
+        if commitments.len() != m || reveals.len() != m {
+            return None;
+        }
         for (slot, reveal) in reveals.iter().enumerate() {
             if reveal.digest(&self.context) != commitments[slot].hash
                 || !self.verify_commitment(slot, &commitments[slot])
@@ -218,22 +220,24 @@ impl VaultRound {
                 return None;
             }
         }
-        let public_shares = [
-            &first.sender_offset,
-            &second.sender_offset,
-            &first.script_nonce,
-            &second.script_nonce,
-            &first.metadata_nonce,
-            &second.metadata_nonce,
-        ];
+        // Every secret share point of every signer must be non-identity and pairwise distinct.
+        let mut public_shares: Vec<&UncompressedPublicKey> = Vec::with_capacity(3 * m);
+        for reveal in reveals {
+            public_shares.extend([&reveal.sender_offset, &reveal.script_nonce, &reveal.metadata_nonce]);
+        }
         for (index, share) in public_shares.iter().enumerate() {
             if **share == Default::default() || public_shares[..index].contains(share) {
                 return None;
             }
         }
-        let offset = &first.sender_offset + &second.sender_offset;
-        let script_nonce = &first.script_nonce + &second.script_nonce;
-        let metadata_nonce = &first.metadata_nonce + &second.metadata_nonce;
+        let mut offset = UncompressedPublicKey::default();
+        let mut script_nonce = UncompressedPublicKey::default();
+        let mut metadata_nonce = UncompressedPublicKey::default();
+        for reveal in reveals {
+            offset = &offset + &reveal.sender_offset;
+            script_nonce = &script_nonce + &reveal.script_nonce;
+            metadata_nonce = &metadata_nonce + &reveal.metadata_nonce;
+        }
         if offset == Default::default()
             || script_nonce == Default::default()
             || metadata_nonce == Default::default()
@@ -296,15 +300,18 @@ impl CommittedSigner {
         self.commitment.clone()
     }
 
-    pub fn reveal(self, commitments: [VaultCommitment; 2]) -> Option<RevealedSigner> {
+    pub fn reveal(self, commitments: Vec<VaultCommitment>) -> Option<RevealedSigner> {
         let slot = self
             .round
             .quorum
             .iter()
             .position(|&member| member == self.member)?;
-        if commitments[slot].hash != self.commitment.hash
-            || !self.round.verify_commitment(0, &commitments[0])
-            || !self.round.verify_commitment(1, &commitments[1])
+        if commitments.get(slot)?.hash != self.commitment.hash
+            || commitments.len() != self.round.quorum.len()
+            || commitments
+                .iter()
+                .enumerate()
+                .any(|(index, commitment)| !self.round.verify_commitment(index, commitment))
         {
             return None;
         }
@@ -317,7 +324,7 @@ impl CommittedSigner {
 
 pub struct RevealedSigner {
     committed: CommittedSigner,
-    commitments: [VaultCommitment; 2],
+    commitments: Vec<VaultCommitment>,
 }
 
 impl RevealedSigner {
@@ -325,13 +332,13 @@ impl RevealedSigner {
         self.committed.reveal.clone()
     }
 
-    pub fn commitments(&self) -> [VaultCommitment; 2] {
+    pub fn commitments(&self) -> Vec<VaultCommitment> {
         self.commitments.clone()
     }
 
     pub fn approve(
         self,
-        reveals: &[VaultReveal; 2],
+        reveals: &[VaultReveal],
         proposal: &Transaction,
         input_mask: &PrivateKey,
         receipt: &WalletMessageSchnorrSignature,
@@ -353,7 +360,7 @@ impl RevealedSigner {
             approved: self.committed,
             review,
             proposal: proposal.clone(),
-            reveals: reveals.clone(),
+            reveals: reveals.to_vec(),
             gate: CompressedCheckSigSchnorrSignature::new_from_schnorr(signature),
         })
     }
@@ -363,7 +370,7 @@ pub struct ApprovedSigner {
     approved: CommittedSigner,
     review: VaultSweepReview,
     proposal: Transaction,
-    reveals: [VaultReveal; 2],
+    reveals: Vec<VaultReveal>,
     gate: CompressedCheckSigSchnorrSignature,
 }
 
@@ -376,13 +383,13 @@ impl ApprovedSigner {
         self.gate.clone()
     }
 
-    pub fn sign(self, gates: &[CompressedCheckSigSchnorrSignature; 2]) -> Option<VaultPartial> {
+    pub fn sign(self, gates: &[CompressedCheckSigSchnorrSignature]) -> Option<VaultPartial> {
         let round = &self.approved.round;
         let slot = round
             .quorum
             .iter()
             .position(|&member| member == self.approved.member)?;
-        if gates[slot] != self.gate {
+        if gates.len() != round.quorum.len() || gates[slot] != self.gate {
             return None;
         }
         let challenges = round.challenges(&self.proposal, &self.reveals, gates)?;

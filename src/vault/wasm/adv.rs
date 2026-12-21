@@ -10,7 +10,7 @@ struct Flow {
     recipient: String,
     input: String,
     input_mask: String,
-    signers: [WasmVaultSigner; 3],
+    signers: Vec<WasmVaultSigner>,
     asm: WasmVaultAssembler,
     session: String,
     pair: [usize; 2],
@@ -170,26 +170,26 @@ fn adv_enrollment_rejects_rogue_and_duplicate_members() {
     let stranger = PrivateKey::random(&mut rand::rng());
     let bad = WalletMessageSchnorrSignature::sign(&stranger, policy.id().as_bytes(), &mut rand::rng()).unwrap();
     let members_arr = [pk[0].clone(), pk[1].clone(), pk[2].clone()];
-    assert!(VaultPolicy::enroll(net, members_arr.clone(), &[good[0].clone(), good[1].clone(), bad.clone()]).is_none());
+    assert!(VaultPolicy::enroll(net, 2, members_arr.clone().to_vec(), &[good[0].clone(), good[1].clone(), bad.clone()]).is_none());
     // proof for a *different* policy id (replay a PoP from another enrollment)
     let (_, other_members) = enroll_policy(net);
-    let other_id = VaultPolicy::enrollment_id(net, &std::array::from_fn(|i| CompressedPublicKey::from_secret_key(&other_members[i])));
+    let other_id = VaultPolicy::enrollment_id(net, 2, &other_members.iter().map(CompressedPublicKey::from_secret_key).collect::<Vec<_>>());
     let wrong_ctx = WalletMessageSchnorrSignature::sign(&members[2], other_id.as_bytes(), &mut rand::rng()).unwrap();
-    assert!(VaultPolicy::enroll(net, members_arr.clone(), &[good[0].clone(), good[1].clone(), wrong_ctx]).is_none());
+    assert!(VaultPolicy::enroll(net, 2, members_arr.clone().to_vec(), &[good[0].clone(), good[1].clone(), wrong_ctx]).is_none());
     // duplicate member key
     let dup = [pk[0].clone(), pk[0].clone(), pk[1].clone()];
-    let dup_id = VaultPolicy::enrollment_id(net, &dup);
+    let dup_id = VaultPolicy::enrollment_id(net, 2, &dup);
     let dp: Vec<_> = [&members[0], &members[0], &members[1]]
         .iter()
         .map(|m| WalletMessageSchnorrSignature::sign(m, dup_id.as_bytes(), &mut rand::rng()).unwrap())
         .collect();
-    assert!(VaultPolicy::enroll(net, dup, &[dp[0].clone(), dp[1].clone(), dp[2].clone()]).is_none());
+    assert!(VaultPolicy::enroll(net, 2, dup.to_vec(), &[dp[0].clone(), dp[1].clone(), dp[2].clone()]).is_none());
     // opposite keys: pk and -pk sum to the identity -> degenerate quorum
     let neg = PrivateKey::default() - &members[0];
     let negpk = CompressedPublicKey::from_secret_key(&neg);
     let mut trio = [pk[0].clone(), negpk, pk[1].clone()];
     trio.sort_by_key(|k| k.to_hex());
-    let tid = VaultPolicy::enrollment_id(net, &trio);
+    let tid = VaultPolicy::enrollment_id(net, 2, &trio);
     let secret_for = |k: &CompressedPublicKey| {
         [&members[0], &neg, &members[1]]
             .into_iter()
@@ -201,13 +201,13 @@ fn adv_enrollment_rejects_rogue_and_duplicate_members() {
         .iter()
         .map(|k| WalletMessageSchnorrSignature::sign(&secret_for(k), tid.as_bytes(), &mut rand::rng()).unwrap())
         .collect();
-    assert!(VaultPolicy::enroll(net, trio, &[tp[0].clone(), tp[1].clone(), tp[2].clone()]).is_none(),
+    assert!(VaultPolicy::enroll(net, 2, trio.to_vec(), &[tp[0].clone(), tp[1].clone(), tp[2].clone()]).is_none(),
         "policy with pk + (-pk) quorum accepted");
     // cross-network: same members enrolled under mainnet id must not verify as esmeralda
-    let mid = VaultPolicy::enrollment_id(Network::MainNet, &members_arr);
+    let mid = VaultPolicy::enrollment_id(Network::MainNet, 2, &members_arr);
     assert_ne!(mid, *policy.id());
     let mp: Vec<_> = members.iter().map(|m| WalletMessageSchnorrSignature::sign(m, mid.as_bytes(), &mut rand::rng()).unwrap()).collect();
-    assert!(VaultPolicy::enroll(net, members_arr, &[mp[0].clone(), mp[1].clone(), mp[2].clone()]).is_none());
+    assert!(VaultPolicy::enroll(net, 2, members_arr.to_vec(), &[mp[0].clone(), mp[1].clone(), mp[2].clone()]).is_none());
 }
 
 // ---- D/E: nonce safety: a signer must never sign twice ----

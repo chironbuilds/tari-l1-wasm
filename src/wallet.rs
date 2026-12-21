@@ -780,7 +780,7 @@ impl VaultSweepReview {
 
 pub fn review_vault_sweep(
     policy: &crate::vault::VaultPolicy,
-    quorum: [usize; 2],
+    quorum: &[usize],
     attempt: &FixedHash,
     resolved_input: &TransactionOutput,
     input_mask: &PrivateKey,
@@ -831,13 +831,12 @@ pub fn review_vault_sweep(
     let output = vault_recipient_output_hash(output.clone());
     let digest = crate::hashing::blake2b_256_hex(
         format!(
-            "outruna-vault-sweep-v1:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            "outruna-vault-sweep-v1:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
             network.as_byte(),
             policy.id().to_hex(),
             attempt.to_hex(),
             input_hash.to_hex(),
-            quorum[0],
-            quorum[1],
+            quorum.iter().map(|index| index.to_string()).collect::<Vec<_>>().join(","),
             quorum_key.to_hex(),
             recipient.to_base58(),
             amount_micro,

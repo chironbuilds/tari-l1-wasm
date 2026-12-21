@@ -152,8 +152,8 @@ impl Challenges {
 impl VaultRound {
     pub fn propose(
         &self,
-        commitments: &[VaultCommitment; 2],
-        reveals: &[VaultReveal; 2],
+        commitments: &[VaultCommitment],
+        reveals: &[VaultReveal],
         input_mask: &PrivateKey,
     ) -> Option<Transaction> {
         let offset = self.verify_reveals(commitments, reveals)?;
@@ -252,8 +252,8 @@ impl VaultRound {
 
     pub(super) fn verify_proposal(
         &self,
-        commitments: &[VaultCommitment; 2],
-        reveals: &[VaultReveal; 2],
+        commitments: &[VaultCommitment],
+        reveals: &[VaultReveal],
         proposal: &Transaction,
         input_mask: &PrivateKey,
         receipt: &WalletMessageSchnorrSignature,
@@ -302,7 +302,7 @@ impl VaultRound {
     ) -> Option<VaultSweepReview> {
         review_vault_sweep(
             &self.policy,
-            self.quorum,
+            &self.quorum,
             &self.attempt,
             &self.input,
             input_mask,
@@ -316,8 +316,8 @@ impl VaultRound {
     pub(super) fn challenges(
         &self,
         proposal: &Transaction,
-        reveals: &[VaultReveal; 2],
-        gates: &[CompressedCheckSigSchnorrSignature; 2],
+        reveals: &[VaultReveal],
+        gates: &[CompressedCheckSigSchnorrSignature],
     ) -> Option<Challenges> {
         let [input] = proposal.body.inputs().as_slice() else {
             return None;
@@ -331,16 +331,22 @@ impl VaultRound {
             return None;
         }
         let script = self.policy.script().ok()?;
-        let quorum = self.policy.quorum(self.quorum)?;
+        let quorum = self.policy.quorum(&self.quorum)?;
         let stack = ExecutionStack::new(gates.iter().cloned().map(StackItem::Signature).collect());
         if script.execute(&stack).ok()? != StackItem::PublicKey(quorum.clone()) {
             return None;
         }
-        let [first, second] = reveals;
-        let script_nonce =
-            CompressedPublicKey::new_from_pk(&first.script_nonce + &second.script_nonce);
-        let metadata_nonce =
-            CompressedPublicKey::new_from_pk(&first.metadata_nonce + &second.metadata_nonce);
+        if reveals.len() != self.quorum.len() || gates.len() != self.quorum.len() {
+            return None;
+        }
+        let mut script_sum = UncompressedPublicKey::default();
+        let mut metadata_sum = UncompressedPublicKey::default();
+        for reveal in reveals {
+            script_sum = &script_sum + &reveal.script_nonce;
+            metadata_sum = &metadata_sum + &reveal.metadata_nonce;
+        }
+        let script_nonce = CompressedPublicKey::new_from_pk(script_sum);
+        let metadata_nonce = CompressedPublicKey::new_from_pk(metadata_sum);
         Some(Challenges {
             script: TransactionInput::build_script_signature_challenge(
                 input.version,
@@ -369,13 +375,13 @@ impl VaultRound {
 
     pub fn finalize(
         &self,
-        commitments: &[VaultCommitment; 2],
-        reveals: &[VaultReveal; 2],
+        commitments: &[VaultCommitment],
+        reveals: &[VaultReveal],
         proposal: Transaction,
         input_mask: &PrivateKey,
         receipt: &WalletMessageSchnorrSignature,
-        gates: &[CompressedCheckSigSchnorrSignature; 2],
-        partials: &[VaultPartial; 2],
+        gates: &[CompressedCheckSigSchnorrSignature],
+        partials: &[VaultPartial],
         nonces: &MaskNonces,
         height: u64,
     ) -> Option<Transaction> {
@@ -385,6 +391,9 @@ impl VaultRound {
         }
         let challenges = self.challenges(&proposal, reveals, gates)?;
         let approval = challenges.approval_digest(&self.context, review.session_id());
+        if partials.len() != self.quorum.len() {
+            return None;
+        }
         for (slot, partial) in partials.iter().enumerate() {
             let key = self.policy.members[self.quorum[slot]]
                 .to_public_key()
@@ -422,8 +431,8 @@ impl VaultRound {
         &self,
         mut proposal: Transaction,
         input_mask: &PrivateKey,
-        reveals: &[VaultReveal; 2],
-        partials: &[VaultPartial; 2],
+        reveals: &[VaultReveal],
+        partials: &[VaultPartial],
         nonces: &MaskNonces,
         challenges: Challenges,
     ) -> Option<Transaction> {
@@ -477,8 +486,11 @@ impl VaultRound {
     }
 }
 
-fn shared_secret(reveals: &[VaultReveal; 2]) -> Option<CompressedPublicKey> {
-    let shared = &reveals[0].dh_share + &reveals[1].dh_share;
+fn shared_secret(reveals: &[VaultReveal]) -> Option<CompressedPublicKey> {
+    let mut shared = UncompressedPublicKey::default();
+    for reveal in reveals {
+        shared = &shared + &reveal.dh_share;
+    }
     (shared != Default::default()).then(|| CompressedPublicKey::new_from_pk(shared))
 }
 

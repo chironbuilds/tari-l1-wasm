@@ -219,18 +219,18 @@ fn vault_receipt_is_bound_to_recipient_session_and_output() {
         KeyManager::new_random().unwrap(),
     ];
     members.sort_by_key(|member| member.get_spend_key().pub_key.to_hex());
-    let keys = std::array::from_fn(|i| members[i].get_spend_key().pub_key);
-    let id = VaultPolicy::enrollment_id(network, &keys);
+    let keys: Vec<_> = members.iter().map(|m| m.get_spend_key().pub_key).collect();
+    let id = VaultPolicy::enrollment_id(network, 2, &keys);
     let proofs: [WalletMessageSchnorrSignature; 3] = std::array::from_fn(|i| {
         members[i]
             .sign_message_with_spend_key(id.as_bytes(), None)
             .unwrap()
     });
-    assert!(VaultPolicy::enroll(Network::LocalNet, keys.clone(), &proofs).is_none());
+    assert!(VaultPolicy::enroll(Network::LocalNet, 2, keys.clone(), &proofs).is_none());
     let mut duplicates = keys.clone();
     duplicates[1] = duplicates[0].clone();
-    assert!(VaultPolicy::enroll(network, duplicates, &proofs).is_none());
-    let policy = VaultPolicy::enroll(network, keys, &proofs).unwrap();
+    assert!(VaultPolicy::enroll(network, 2, duplicates, &proofs).is_none());
+    let policy = VaultPolicy::enroll(network, 2, keys, &proofs).unwrap();
     let input_mask = alice
         .get_private_key(input.commitment_mask_key_id())
         .unwrap();
@@ -255,7 +255,7 @@ fn vault_receipt_is_bound_to_recipient_session_and_output() {
     for pair in [[0, 1], [0, 2], [1, 2]] {
         assert_eq!(
             resolved.script.execute(&stack(&pair)).unwrap(),
-            StackItem::PublicKey(policy.quorum(pair).unwrap())
+            StackItem::PublicKey(policy.quorum(&pair).unwrap())
         );
     }
     assert!(resolved.script.execute(&stack(&[0])).is_err());
@@ -310,18 +310,18 @@ fn vault_receipt_is_bound_to_recipient_session_and_output() {
             candidate,
         )
     };
-    let review = derive(&tx, fee, [0, 1], 4_999_000).unwrap();
+    let review = derive(&tx, fee, &[0usize, 1], 4_999_000).unwrap();
     let session = review.session_id().to_hex();
     assert_ne!(
-        derive(&tx, fee, [0, 2], 4_999_000).unwrap().session_id(),
+        derive(&tx, fee, &[0usize, 2], 4_999_000).unwrap().session_id(),
         review.session_id()
     );
-    assert!(derive(&tx, fee, [0, 0], 4_999_000).is_none());
-    assert!(derive(&tx, fee + 1, [0, 1], 4_999_000).is_none());
-    assert!(derive(&tx, fee, [0, 1], 4_999_001).is_none());
+    assert!(derive(&tx, fee, &[0usize, 0], 4_999_000).is_none());
+    assert!(derive(&tx, fee + 1, &[0usize, 1], 4_999_000).is_none());
+    assert!(derive(&tx, fee, &[0usize, 1], 4_999_001).is_none());
     let mut extra = tx.clone();
     extra.body.add_output(output.clone());
-    assert!(derive(&extra, fee, [0, 1], 4_999_000).is_none());
+    assert!(derive(&extra, fee, &[0usize, 1], 4_999_000).is_none());
     let receipt: serde_json::Value = serde_json::from_str(
         &bob.confirm_vault_recipient(
             &session,
@@ -342,7 +342,7 @@ fn vault_receipt_is_bound_to_recipient_session_and_output() {
     );
     assert!(review.verify_recipient(&signature));
     assert!(
-        !derive(&build(), fee, [0, 1], 4_999_000)
+        !derive(&build(), fee, &[0usize, 1], 4_999_000)
             .unwrap()
             .verify_recipient(&signature)
     );

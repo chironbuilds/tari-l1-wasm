@@ -83,11 +83,15 @@ Watch-only wallets cannot spend.
 
 ## Multisig vaults
 
-Fund a 2-of-3 vault with `WasmVaultFundingBuilder`; use two `WasmVaultSigner`
-instances and `WasmVaultAssembler` for single-input sweeps. A sweep fee above 1 XTM or above the payment amount is rejected.
-Policy rotation is not supported yet.
-Amounts and fees are in micro-Minotari. Securely retain member keys and deposit
-masks, and free WASM handles after use.
+Fund an m-of-n vault with `WasmVaultFundingBuilder`. A policy has between 2 and 12 members and a
+threshold `m` with 2 <= m <= n (for example 2-of-3, 3-of-5 or 5-of-7). The policy record carries
+`threshold`, the sorted member keys and one proof of possession per member
+(`WasmVaultSigner.enrollmentProof(membersJson, threshold)`); the threshold is part of the policy id.
+Each sweep names a quorum: exactly `m` member indexes in ascending order. Use one
+`WasmVaultSigner` per quorum member and a `WasmVaultAssembler` for single-input sweeps.
+Amounts and fees are in micro-Minotari. A sweep fee above 1 XTM or above the payment amount is
+rejected. Policy rotation is not supported yet. Securely retain member keys and deposit masks, and
+free WASM handles after use.
 
 ## Building from source
 

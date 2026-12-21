@@ -100,14 +100,38 @@ fn parse_commitment_hex(field: &str, hex: &str) -> Result<CompressedCommitment, 
     CompressedCommitment::from_hex(hex).map_err(|e| js_err(field, e))
 }
 
-/// A quorum member index: an integer in 0..3, parsed without a lossy `as usize` cast (wasm32
+/// A quorum member index: an integer below the member cap, parsed without a lossy `as usize` cast (wasm32
 /// `usize` is 32 bits, so a cast would silently wrap large values).
 fn parse_member_index(value: &Value) -> Result<usize, String> {
     value
         .as_u64()
-        .filter(|index| *index < 3)
+        .filter(|index| (*index as usize) < super::MAX_VAULT_MEMBERS)
         .map(|index| index as usize)
         .ok_or_else(|| fail("invalid quorum index"))
+}
+
+fn parse_quorum(items: &[Value]) -> Result<Vec<usize>, String> {
+    if items.len() < 2 || items.len() > super::MAX_VAULT_MEMBERS {
+        return Err(fail("invalid quorum size"));
+    }
+    items.iter().map(parse_member_index).collect()
+}
+
+/// Parses a JSON array that must hold exactly `expected` entries (one per quorum member).
+fn parse_exact<T>(
+    json: &str,
+    expected: usize,
+    what: &str,
+    parse: impl Fn(&Value) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
+    let value: Value = serde_json::from_str(json).map_err(|e| js_err(what, e))?;
+    let items = value
+        .as_array()
+        .ok_or_else(|| fail(&format!("{what} must be an array")))?;
+    if items.len() != expected {
+        return Err(fail(&format!("expected {expected} {what}")));
+    }
+    items.iter().map(parse).collect()
 }
 
 fn parse_u64(field: &str, value: &Value) -> Result<u64, String> {
@@ -340,23 +364,32 @@ fn partial_from_json(value: &Value) -> Result<VaultPartial, String> {
     })
 }
 
-fn parse_members(members_value: &[Value]) -> Result<[CompressedPublicKey; 3], String> {
-    if members_value.len() != 3 {
-        return Err(fail("policy requires exactly three members"));
+fn parse_members(members_value: &[Value]) -> Result<Vec<CompressedPublicKey>, String> {
+    if members_value.len() < 2 || members_value.len() > super::MAX_VAULT_MEMBERS {
+        return Err(fail("policy requires between 2 and 12 members"));
     }
-    let mut members: [CompressedPublicKey; 3] = std::array::from_fn(|_| CompressedPublicKey::default());
-    for (index, member) in members_value.iter().enumerate() {
-        let hex = match member {
-            Value::String(hex) => hex.as_str(),
-            Value::Object(_) => member
-                .get("publicKeyHex")
-                .and_then(Value::as_str)
-                .ok_or_else(|| fail("missing member public key"))?,
-            _ => return Err(fail("invalid member entry")),
-        };
-        members[index] = parse_compressed_pub_hex("member public key", hex)?;
-    }
-    Ok(members)
+    members_value
+        .iter()
+        .map(|member| {
+            let hex = match member {
+                Value::String(hex) => hex.as_str(),
+                Value::Object(_) => member
+                    .get("publicKeyHex")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| fail("missing member public key"))?,
+                _ => return Err(fail("invalid member entry")),
+            };
+            parse_compressed_pub_hex("member public key", hex)
+        })
+        .collect()
+}
+
+fn parse_threshold(value: &Value) -> Result<usize, String> {
+    value
+        .as_u64()
+        .filter(|t| (2..=super::MAX_VAULT_MEMBERS as u64).contains(t))
+        .map(|t| t as usize)
+        .ok_or_else(|| fail("invalid policy threshold"))
 }
 
 pub(crate) fn parse_policy_record(record: &str) -> Result<VaultPolicy, String> {
@@ -376,25 +409,29 @@ pub(crate) fn parse_policy_record(record: &str) -> Result<VaultPolicy, String> {
             .and_then(Value::as_array)
             .ok_or_else(|| fail("missing policy members"))?,
     )?;
+    let threshold = parse_threshold(
+        value
+            .get("threshold")
+            .ok_or_else(|| fail("missing policy threshold"))?,
+    )?;
     let proofs_value = value
         .get("proofs")
         .and_then(Value::as_array)
         .ok_or_else(|| fail("missing policy proofs"))?;
-    if proofs_value.len() != 3 {
-        return Err(fail("policy requires exactly three proofs"));
+    if proofs_value.len() != members.len() {
+        return Err(fail("policy requires one proof per member"));
     }
-    let mut proofs: [WalletMessageSchnorrSignature; 3] =
-        std::array::from_fn(|_| WalletMessageSchnorrSignature::default());
-    for (index, proof) in proofs_value.iter().enumerate() {
-        proofs[index] = wallet_sig_from_json(proof)?;
-    }
-    VaultPolicy::enroll(network, members, &proofs).ok_or_else(|| fail("policy enrollment rejected"))
+    let proofs = proofs_value
+        .iter()
+        .map(wallet_sig_from_json)
+        .collect::<Result<Vec<_>, String>>()?;
+    VaultPolicy::enroll(network, threshold, members, &proofs).ok_or_else(|| fail("policy enrollment rejected"))
 }
 
 struct SessionFields {
     network: Option<String>,
     policy_id: FixedHash,
-    quorum: [usize; 2],
+    quorum: Vec<usize>,
     attempt: FixedHash,
     input: TransactionOutput,
     recipient: TariAddress,
@@ -419,13 +456,7 @@ fn session_fields(value: &Value) -> Result<SessionFields, String> {
         .get("quorum")
         .and_then(Value::as_array)
         .ok_or_else(|| fail("missing session quorum"))?;
-    if quorum_value.len() != 2 {
-        return Err(fail("session quorum must be two indices"));
-    }
-    let quorum = [
-        parse_member_index(&quorum_value[0])?,
-        parse_member_index(&quorum_value[1])?,
-    ];
+    let quorum = parse_quorum(quorum_value)?;
     let attempt = parse_fixed_hex(
         "session attempt",
         value
@@ -498,12 +529,12 @@ fn build_round(policy: &VaultPolicy, fields: &SessionFields) -> Result<VaultRoun
     if fields.recipient.network() != policy.network() {
         return Err(fail("recipient network mismatch"));
     }
-    if policy.quorum(fields.quorum).is_none() {
+    if policy.quorum(&fields.quorum).is_none() {
         return Err(fail("invalid session quorum"));
     }
     VaultRound::new(
         policy.clone(),
-        fields.quorum,
+        fields.quorum.clone(),
         fields.attempt,
         fields.input.clone(),
         fields.recipient.clone(),
@@ -641,7 +672,7 @@ impl WasmVaultSigner {
 
     /// Signs a proof of possession over the policy enrollment id.
     #[wasm_bindgen(js_name = enrollmentProof)]
-    pub fn enrollment_proof(&self, members_json: &str) -> Result<String, String> {
+    pub fn enrollment_proof(&self, members_json: &str, threshold: u32) -> Result<String, String> {
         let value: Value =
             serde_json::from_str(members_json).map_err(|e| js_err("invalid members", e))?;
         let members = parse_members(
@@ -649,7 +680,11 @@ impl WasmVaultSigner {
                 .as_array()
                 .ok_or_else(|| fail("members must be an array"))?,
         )?;
-        let id = VaultPolicy::enrollment_id(self.network, &members);
+        let threshold = parse_threshold(&Value::from(threshold))?;
+        if threshold > members.len() {
+            return Err(fail("invalid policy threshold"));
+        }
+        let id = VaultPolicy::enrollment_id(self.network, threshold, &members);
         let signature = WalletMessageSchnorrSignature::sign(&self.key, id.as_bytes(), &mut rand::rng())
             .map_err(|e| js_err("enrollment proof failed", e))?;
         Ok(wallet_sig_to_json(&signature).to_string())
@@ -662,7 +697,7 @@ impl WasmVaultSigner {
         if policy.network() != self.network {
             return Err(fail("policy network mismatch"));
         }
-        if member_index >= 3 {
+        if member_index as usize >= policy.members().len() {
             return Err(fail("member index out of range"));
         }
         let expected = policy.members()[member_index as usize]
@@ -706,18 +741,7 @@ impl WasmVaultSigner {
     #[wasm_bindgen(js_name = reveal)]
     pub fn reveal(&mut self, commitments_json: &str) -> Result<String, String> {
         self.replay("reveal", commitments_json, |this| {
-            let value: Value = serde_json::from_str(commitments_json)
-                .map_err(|e| js_err("invalid commitments", e))?;
-            let items = value
-                .as_array()
-                .ok_or_else(|| fail("commitments must be an array"))?;
-            if items.len() != 2 {
-                return Err(fail("expected two commitments"));
-            }
-            let commitments = [
-                commitment_from_json(&items[0])?,
-                commitment_from_json(&items[1])?,
-            ];
+            let commitments = parse_exact(commitments_json, this.require_policy()?.threshold(), "commitments", commitment_from_json)?;
             let state = std::mem::replace(&mut this.state, SignerState::Idle);
             let SignerState::Committed(committed) = state else {
                 this.state = state;
@@ -753,7 +777,7 @@ impl WasmVaultSigner {
         Ok(json!({
             "network": self.network.as_key_str(),
             "policyIdHex": round.policy().id().to_hex(),
-            "quorum": round.quorum_pair(),
+            "quorum": round.quorum(),
             "recipient": round.recipient().to_base58(),
             "amountMicro": round.amount().to_string(),
             "feeMicro": round.fee().to_string(),
@@ -792,18 +816,7 @@ impl WasmVaultSigner {
             let receipt: Value =
                 serde_json::from_str(receipt_json).map_err(|e| js_err("invalid receipt", e))?;
             let receipt = receipt_from_json(&receipt)?;
-            let reveals_value: Value =
-                serde_json::from_str(reveals_json).map_err(|e| js_err("invalid reveals", e))?;
-            let reveals_items = reveals_value
-                .as_array()
-                .ok_or_else(|| fail("reveals must be an array"))?;
-            if reveals_items.len() != 2 {
-                return Err(fail("expected two reveals"));
-            }
-            let reveals = [
-                reveal_from_json(&reveals_items[0])?,
-                reveal_from_json(&reveals_items[1])?,
-            ];
+            let reveals = parse_exact(reveals_json, this.require_policy()?.threshold(), "reveals", reveal_from_json)?;
             let input_mask = this
                 .input_mask
                 .clone()
@@ -827,15 +840,7 @@ impl WasmVaultSigner {
     #[wasm_bindgen]
     pub fn sign(&mut self, gates_json: &str) -> Result<String, String> {
         self.replay("sign", gates_json, |this| {
-            let value: Value =
-                serde_json::from_str(gates_json).map_err(|e| js_err("invalid gates", e))?;
-            let items = value
-                .as_array()
-                .ok_or_else(|| fail("gates must be an array"))?;
-            if items.len() != 2 {
-                return Err(fail("expected two gates"));
-            }
-            let gates = [check_sig_from_json(&items[0])?, check_sig_from_json(&items[1])?];
+            let gates = parse_exact(gates_json, this.require_policy()?.threshold(), "gates", check_sig_from_json)?;
             let state = std::mem::replace(&mut this.state, SignerState::Idle);
             let SignerState::Approved(approved) = state else {
                 this.state = state;
@@ -878,16 +883,11 @@ impl WasmVaultAssembler {
         let policy = parse_policy_record(policy_record)?;
         let quorum_value: Value =
             serde_json::from_str(quorum_json).map_err(|e| js_err("invalid quorum", e))?;
-        let quorum_items = quorum_value
-            .as_array()
-            .ok_or_else(|| fail("quorum must be an array"))?;
-        if quorum_items.len() != 2 {
-            return Err(fail("quorum must be two indices"));
-        }
-        let quorum = [
-            parse_member_index(&quorum_items[0])?,
-            parse_member_index(&quorum_items[1])?,
-        ];
+        let quorum = parse_quorum(
+            quorum_value
+                .as_array()
+                .ok_or_else(|| fail("quorum must be an array"))?,
+        )?;
         let attempt = parse_fixed_hex("attempt", attempt_hex)?;
         let input: TransactionOutput =
             serde_json::from_str(input_json).map_err(|e| js_err("invalid input", e))?;
@@ -922,7 +922,7 @@ impl WasmVaultAssembler {
             "kind": "outruna-tari-vault-session-v1",
             "network": self.policy.network().as_key_str(),
             "policyIdHex": self.policy.id().to_hex(),
-            "quorum": self.round.quorum_pair(),
+            "quorum": self.round.quorum(),
             "attemptHex": self.round.attempt().to_hex(),
             "input": serde_json::to_value(self.round.input()).map_err(|e| js_err("input", e))?,
             "recipient": self.round.recipient().to_base58(),
@@ -948,27 +948,8 @@ impl WasmVaultAssembler {
     /// Builds the proposed sweep from both reveals.
     #[wasm_bindgen]
     pub fn propose(&self, reveals_json: &str, commitments_json: &str) -> Result<String, String> {
-        let reveals_value: Value =
-            serde_json::from_str(reveals_json).map_err(|e| js_err("invalid reveals", e))?;
-        let reveals_items = reveals_value
-            .as_array()
-            .ok_or_else(|| fail("reveals must be an array"))?;
-        if reveals_items.len() != 2 {
-            return Err(fail("expected two reveals"));
-        }
-        let reveals = [reveal_from_json(&reveals_items[0])?, reveal_from_json(&reveals_items[1])?];
-        let commitments_value: Value =
-            serde_json::from_str(commitments_json).map_err(|e| js_err("invalid commitments", e))?;
-        let commitment_items = commitments_value
-            .as_array()
-            .ok_or_else(|| fail("commitments must be an array"))?;
-        if commitment_items.len() != 2 {
-            return Err(fail("expected two commitments"));
-        }
-        let commitments = [
-            commitment_from_json(&commitment_items[0])?,
-            commitment_from_json(&commitment_items[1])?,
-        ];
+        let reveals = parse_exact(reveals_json, self.policy.threshold(), "reveals", reveal_from_json)?;
+        let commitments = parse_exact(commitments_json, self.policy.threshold(), "commitments", commitment_from_json)?;
         let input_mask = self
             .input_mask
             .as_ref()
@@ -1027,51 +1008,10 @@ impl WasmVaultAssembler {
                 &serde_json::from_str::<Value>(receipt_json)
                     .map_err(|e| js_err("invalid receipt", e))?,
             )?;
-            let gates_value: Value =
-                serde_json::from_str(gates_json).map_err(|e| js_err("invalid gates", e))?;
-            let gates_items = gates_value
-                .as_array()
-                .ok_or_else(|| fail("gates must be an array"))?;
-            if gates_items.len() != 2 {
-                return Err(fail("expected two gates"));
-            }
-            let gates = [check_sig_from_json(&gates_items[0])?, check_sig_from_json(&gates_items[1])?];
-            let partials_value: Value =
-                serde_json::from_str(partials_json).map_err(|e| js_err("invalid partials", e))?;
-            let partials_items = partials_value
-                .as_array()
-                .ok_or_else(|| fail("partials must be an array"))?;
-            if partials_items.len() != 2 {
-                return Err(fail("expected two partials"));
-            }
-            let partials = [
-                partial_from_json(&partials_items[0])?,
-                partial_from_json(&partials_items[1])?,
-            ];
-            let reveals_value: Value =
-                serde_json::from_str(reveals_json).map_err(|e| js_err("invalid reveals", e))?;
-            let reveals_items = reveals_value
-                .as_array()
-                .ok_or_else(|| fail("reveals must be an array"))?;
-            if reveals_items.len() != 2 {
-                return Err(fail("expected two reveals"));
-            }
-            let reveals = [
-                reveal_from_json(&reveals_items[0])?,
-                reveal_from_json(&reveals_items[1])?,
-            ];
-            let commitments_value: Value = serde_json::from_str(commitments_json)
-                .map_err(|e| js_err("invalid commitments", e))?;
-            let commitment_items = commitments_value
-                .as_array()
-                .ok_or_else(|| fail("commitments must be an array"))?;
-            if commitment_items.len() != 2 {
-                return Err(fail("expected two commitments"));
-            }
-            let commitments = [
-                commitment_from_json(&commitment_items[0])?,
-                commitment_from_json(&commitment_items[1])?,
-            ];
+            let gates = parse_exact(gates_json, self.policy.threshold(), "gates", check_sig_from_json)?;
+            let partials = parse_exact(partials_json, self.policy.threshold(), "partials", partial_from_json)?;
+            let reveals = parse_exact(reveals_json, self.policy.threshold(), "reveals", reveal_from_json)?;
+            let commitments = parse_exact(commitments_json, self.policy.threshold(), "commitments", commitment_from_json)?;
             let input_mask = self
                 .input_mask
                 .as_ref()

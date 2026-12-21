@@ -36,19 +36,31 @@ use crate::{
     wallet::{WasmWallet, create_self_utxo_impl},
 };
 
-fn enroll_policy(network: Network) -> (VaultPolicy, [PrivateKey; 3]) {
-    let mut members = std::array::from_fn::<_, 3, _>(|_| PrivateKey::random(&mut rand::rng()));
+pub(super) fn enroll_policy_mn(
+    network: Network,
+    threshold: usize,
+    n: usize,
+) -> (VaultPolicy, Vec<PrivateKey>) {
+    let mut members: Vec<PrivateKey> =
+        (0..n).map(|_| PrivateKey::random(&mut rand::rng())).collect();
     members.sort_by_key(|key| CompressedPublicKey::from_secret_key(key).to_hex());
-    let public = std::array::from_fn(|i| CompressedPublicKey::from_secret_key(&members[i]));
-    let id = VaultPolicy::enrollment_id(network, &public);
-    let proofs = std::array::from_fn(|i| {
-        WalletMessageSchnorrSignature::sign(&members[i], id.as_bytes(), &mut rand::rng()).unwrap()
-    });
-    let policy = VaultPolicy::enroll(network, public, &proofs).unwrap();
+    let public: Vec<CompressedPublicKey> =
+        members.iter().map(CompressedPublicKey::from_secret_key).collect();
+    let id = VaultPolicy::enrollment_id(network, threshold, &public);
+    let proofs: Vec<_> = members
+        .iter()
+        .map(|m| WalletMessageSchnorrSignature::sign(m, id.as_bytes(), &mut rand::rng()).unwrap())
+        .collect();
+    let policy = VaultPolicy::enroll(network, threshold, public, &proofs).unwrap();
     (policy, members)
 }
 
-fn policy_json_with_proofs(policy: &VaultPolicy, members: &[PrivateKey; 3]) -> String {
+fn enroll_policy(network: Network) -> (VaultPolicy, [PrivateKey; 3]) {
+    let (policy, members) = enroll_policy_mn(network, 2, 3);
+    (policy, members.try_into().ok().unwrap())
+}
+
+pub(super) fn policy_json_with_proofs(policy: &VaultPolicy, members: &[PrivateKey]) -> String {
     let id = policy.id();
     let proofs = members
         .iter()
@@ -74,7 +86,7 @@ fn policy_json_with_proofs(policy: &VaultPolicy, members: &[PrivateKey; 3]) -> S
     json!({
         "kind": "outruna-tari-vault-policy-v1",
         "network": policy.network().as_key_str(),
-        "threshold": 2,
+        "threshold": policy.threshold(),
         "members": member_values,
         "proofs": proofs,
     })
@@ -96,12 +108,12 @@ fn attempt_hex(tag: u8) -> String {
     FixedHash::new([tag; 32]).to_hex()
 }
 
-fn signers_for(
+pub(super) fn signers_for(
     policy: &VaultPolicy,
-    members: &[PrivateKey; 3],
+    members: &[PrivateKey],
     record: &str,
-) -> [WasmVaultSigner; 3] {
-    std::array::from_fn(|i| {
+) -> Vec<WasmVaultSigner> {
+    (0..members.len()).map(|i| {
         let mut signer = WasmVaultSigner::from_secret_key_hex(
             policy.network().as_key_str(),
             &members[i].to_hex(),
@@ -109,7 +121,7 @@ fn signers_for(
         .unwrap();
         signer.bind(record, i as u32).unwrap();
         signer
-    })
+    }).collect()
 }
 
 
@@ -741,3 +753,6 @@ fn wasm_vault_funding_builds_policy_output() {
 
 #[path = "adv.rs"]
 mod adv;
+
+#[path = "mn.rs"]
+mod mn;
