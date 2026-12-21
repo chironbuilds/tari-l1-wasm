@@ -201,7 +201,7 @@ fn independent_signers_complete_sweep_and_reject_coordinator_redirect() {
                     &input_mask,
                     &reveals,
                     &[coordinator_share, honest_share_from_a],
-                    copied_mask_nonces,
+                    &copied_mask_nonces,
                     challenges,
                 )
                 .unwrap();
@@ -222,7 +222,7 @@ fn independent_signers_complete_sweep_and_reject_coordinator_redirect() {
                 &recovery,
                 &gates,
                 &partials,
-                nonces,
+                &nonces,
                 10,
             )
             .unwrap();

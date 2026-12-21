@@ -84,7 +84,8 @@ Watch-only wallets cannot spend.
 ## Multisig vaults
 
 Fund a 2-of-3 vault with `WasmVaultFundingBuilder`; use two `WasmVaultSigner`
-instances and `WasmVaultAssembler` for single-input sweeps or policy rotation.
+instances and `WasmVaultAssembler` for single-input sweeps. A sweep fee above 1 XTM or above the payment amount is rejected.
+Policy rotation is not supported yet.
 Amounts and fees are in micro-Minotari. Securely retain member keys and deposit
 masks, and free WASM handles after use.
 

@@ -100,6 +100,16 @@ fn parse_commitment_hex(field: &str, hex: &str) -> Result<CompressedCommitment, 
     CompressedCommitment::from_hex(hex).map_err(|e| js_err(field, e))
 }
 
+/// A quorum member index: an integer in 0..3, parsed without a lossy `as usize` cast (wasm32
+/// `usize` is 32 bits, so a cast would silently wrap large values).
+fn parse_member_index(value: &Value) -> Result<usize, String> {
+    value
+        .as_u64()
+        .filter(|index| *index < 3)
+        .map(|index| index as usize)
+        .ok_or_else(|| fail("invalid quorum index"))
+}
+
 fn parse_u64(field: &str, value: &Value) -> Result<u64, String> {
     match value {
         Value::String(s) => s.parse::<u64>().map_err(|e| js_err(field, e)),
@@ -413,12 +423,8 @@ fn session_fields(value: &Value) -> Result<SessionFields, String> {
         return Err(fail("session quorum must be two indices"));
     }
     let quorum = [
-        quorum_value[0]
-            .as_u64()
-            .ok_or_else(|| fail("invalid quorum index"))? as usize,
-        quorum_value[1]
-            .as_u64()
-            .ok_or_else(|| fail("invalid quorum index"))? as usize,
+        parse_member_index(&quorum_value[0])?,
+        parse_member_index(&quorum_value[1])?,
     ];
     let attempt = parse_fixed_hex(
         "session attempt",
@@ -879,12 +885,8 @@ impl WasmVaultAssembler {
             return Err(fail("quorum must be two indices"));
         }
         let quorum = [
-            quorum_items[0]
-                .as_u64()
-                .ok_or_else(|| fail("invalid quorum index"))? as usize,
-            quorum_items[1]
-                .as_u64()
-                .ok_or_else(|| fail("invalid quorum index"))? as usize,
+            parse_member_index(&quorum_items[0])?,
+            parse_member_index(&quorum_items[1])?,
         ];
         let attempt = parse_fixed_hex("attempt", attempt_hex)?;
         let input: TransactionOutput =
@@ -978,57 +980,6 @@ impl WasmVaultAssembler {
         Ok(serde_json::to_string(&proposal).map_err(|e| js_err("proposal", e))?)
     }
 
-    /// Rotation: sweep the vault input to a new policy-script UTXO.
-    /// Returns `{ proposalJson, newInputMaskHex, newPolicyIdHex }`.
-    #[wasm_bindgen(js_name = proposeRotation)]
-    pub fn propose_rotation(
-        &self,
-        reveals_json: &str,
-        commitments_json: &str,
-        new_policy_record: &str,
-    ) -> Result<String, String> {
-        let new_policy = parse_policy_record(new_policy_record)?;
-        if new_policy.id() == self.policy.id() {
-            return Err(fail("rotation requires a different policy"));
-        }
-        let reveals_value: Value =
-            serde_json::from_str(reveals_json).map_err(|e| js_err("invalid reveals", e))?;
-        let reveals_items = reveals_value
-            .as_array()
-            .ok_or_else(|| fail("reveals must be an array"))?;
-        if reveals_items.len() != 2 {
-            return Err(fail("expected two reveals"));
-        }
-        let reveals = [reveal_from_json(&reveals_items[0])?, reveal_from_json(&reveals_items[1])?];
-        let commitments_value: Value =
-            serde_json::from_str(commitments_json).map_err(|e| js_err("invalid commitments", e))?;
-        let commitment_items = commitments_value
-            .as_array()
-            .ok_or_else(|| fail("commitments must be an array"))?;
-        if commitment_items.len() != 2 {
-            return Err(fail("expected two commitments"));
-        }
-        let commitments = [
-            commitment_from_json(&commitment_items[0])?,
-            commitment_from_json(&commitment_items[1])?,
-        ];
-        let input_mask = self
-            .input_mask
-            .as_ref()
-            .ok_or_else(|| fail("input mask not imported"))?;
-        let (proposal, new_mask) = self
-            .round
-            .propose_rotation(&commitments, &reveals, input_mask, &new_policy)
-            .ok_or_else(|| fail("rotation propose rejected"))?;
-        Ok(json!({
-            "proposalJson": serde_json::to_string(&proposal).map_err(|e| js_err("proposal", e))?,
-            "newInputMaskHex": new_mask.to_hex(),
-            "newPolicyIdHex": new_policy.id().to_hex(),
-        })
-        .to_string())
-    }
-
-    /// Validates a single-input vault transaction against the policy and consensus rules at this height.
     #[wasm_bindgen(js_name = validateFinal)]
     pub fn validate_final(record: &str, transaction: &str, height: u64) -> Result<(), String> {
         let policy = parse_policy_record(record)?;
@@ -1064,7 +1015,11 @@ impl WasmVaultAssembler {
         if let Some(response) = self.cache.get(&hash) {
             return Ok(response.clone());
         }
-        let nonces = self.nonces.take().ok_or_else(|| fail("assembler already finalized"))?;
+        // The mask nonces are consumed only on success. A failed finalize publishes no signature,
+        // so the coordinator can retry after replacing a bad partial instead of losing the session.
+        if self.nonces.is_none() {
+            return Err(fail("assembler already finalized"));
+        }
         let result = (|| -> Result<String, String> {
             let proposal: Transaction = serde_json::from_str(proposal_json)
                 .map_err(|e| js_err("invalid proposal", e))?;
@@ -1131,7 +1086,7 @@ impl WasmVaultAssembler {
                     &receipt,
                     &gates,
                     &partials,
-                    nonces,
+                    self.nonces.as_ref().ok_or_else(|| fail("assembler already finalized"))?,
                     height,
                 )
                 .ok_or_else(|| fail("finalize rejected"))?;
@@ -1139,6 +1094,7 @@ impl WasmVaultAssembler {
         })();
         match result {
             Ok(response) => {
+                self.nonces = None;
                 self.cache.insert(hash, response.clone());
                 Ok(response)
             }

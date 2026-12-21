@@ -41,6 +41,9 @@ use crate::{
 };
 use sweep::{MaskCommitments, VaultPartial};
 
+/// Upper bound on the network fee of a single vault sweep, in micro-Minotari (1 XTM).
+pub const MAX_VAULT_FEE_MICRO: u64 = 1_000_000;
+
 #[derive(Clone)]
 pub struct VaultRound {
     policy: VaultPolicy,
@@ -72,6 +75,11 @@ impl VaultRound {
             || !masks.valid()
             || amount == 0
             || amount.checked_add(fee).is_none()
+            // A signer approves the fee the coordinator chose, and the sweep always spends the whole
+            // input, so an unchecked fee would let a coordinator burn the vault to miners. Cap it
+            // absolutely and relative to the payment.
+            || fee > MAX_VAULT_FEE_MICRO
+            || fee > amount
         {
             return None;
         }

@@ -716,53 +716,6 @@ fn wasm_create_vault_input_is_policy_script() {
     assert!(mask != PrivateKey::default());
 }
 
-#[test]
-fn wasm_rotation_sweeps_to_new_policy() {
-    let (old_policy, old_members) = enroll_policy(Network::Esmeralda);
-    let old_record = policy_json_with_proofs(&old_policy, &old_members);
-    let (new_policy, new_members) = enroll_policy(Network::Esmeralda);
-    let new_record = policy_json_with_proofs(&new_policy, &new_members);
-    assert_ne!(old_policy.id(), new_policy.id());
-    let (_wallet, recipient) = recipient_wallet();
-    let (input, input_mask) = funded_input(&old_policy);
-    let mut signers = signers_for(&old_policy, &old_members, &old_record);
-    let mut assembler = WasmVaultAssembler::new(
-        &old_record,
-        "[0,1]",
-        &attempt_hex(81),
-        &input,
-        &recipient,
-        4_999_000,
-        1000,
-    )
-    .unwrap();
-    assembler.import_input_mask(&input_mask).unwrap();
-    signers[0].import_input_mask(&input_mask).unwrap();
-    signers[1].import_input_mask(&input_mask).unwrap();
-    let session = assembler.session_json().unwrap();
-    let commitments = pack(&[
-        signers[0].begin_round(&session).unwrap(),
-        signers[1].begin_round(&session).unwrap(),
-    ]);
-    let reveals = pack(&[
-        signers[0].reveal(&commitments).unwrap(),
-        signers[1].reveal(&commitments).unwrap(),
-    ]);
-    let rotation = assembler
-        .propose_rotation(&reveals, &commitments, &new_record)
-        .unwrap();
-    let rotation: Value = serde_json::from_str(&rotation).unwrap();
-    assert_eq!(rotation["newInputMaskHex"].as_str().unwrap().len(), 64);
-    assert_eq!(rotation["newPolicyIdHex"], new_policy.id().to_hex());
-    let proposal = rotation["proposalJson"].as_str().unwrap();
-    let proposal_value: Value = serde_json::from_str(proposal).unwrap();
-    let output: TransactionOutput =
-        serde_json::from_value(proposal_value["body"]["outputs"][0].clone()).unwrap();
-    assert!(new_policy.matches_output(&output), "rotation output must be new policy");
-    assert!(!old_policy.matches_output(&output));
-    // Rotation cannot reuse the same policy as a "new" policy.
-    assert!(assembler.propose_rotation(&reveals, &commitments, &old_record).is_err());
-}
 
 #[test]
 fn wasm_vault_funding_builds_policy_output() {
@@ -785,3 +738,6 @@ fn wasm_vault_funding_builds_policy_output() {
     assert!(policy.matches_output(&output));
     let _ = members;
 }
+
+#[path = "adv.rs"]
+mod adv;
