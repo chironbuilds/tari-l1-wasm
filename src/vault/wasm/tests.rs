@@ -767,3 +767,5 @@ mod member;
 mod audit;
 #[path = "threshold.rs"]
 mod threshold;
+#[path = "resume.rs"]
+mod resume;

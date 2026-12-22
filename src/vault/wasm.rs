@@ -616,6 +616,9 @@ pub struct WasmVaultSigner {
     /// The vault's audit secret, if this member holds it. Used only to check that change outputs
     /// are built for the audit key. It is never sent anywhere.
     audit_secret: Option<PrivateKey>,
+    /// The record `exportRound` returns: what this round has produced so far, with its one-time secrets.
+    /// Built step by step as the round advances.
+    saved: Option<Value>,
 }
 
 impl WasmVaultSigner {
@@ -674,6 +677,7 @@ impl WasmVaultSigner {
             cache: ReplayCache::new(),
             input_mask: None,
             audit_secret: None,
+            saved: None,
         })
     }
 
@@ -696,6 +700,7 @@ impl WasmVaultSigner {
             cache: ReplayCache::new(),
             input_mask: None,
             audit_secret: None,
+            saved: None,
         })
     }
 
@@ -715,6 +720,7 @@ impl WasmVaultSigner {
             cache: ReplayCache::new(),
             input_mask: None,
             audit_secret: None,
+            saved: None,
         })
     }
 
@@ -837,6 +843,7 @@ impl WasmVaultSigner {
         self.audit_secret = None;
         self.member = member_index as usize;
         self.state = SignerState::Idle;
+        self.saved = None;
         self.cache.clear();
         Ok(id)
     }
@@ -862,6 +869,15 @@ impl WasmVaultSigner {
                 .ok_or_else(|| fail("this member is not in the quorum"))?;
             let committed = round.commit(this.member, key).ok_or_else(|| fail("commit rejected"))?;
             let response = commitment_to_json(&committed.commitment()).to_string();
+            let secrets = committed.secrets();
+            this.saved = Some(json!({
+                "v": 1,
+                "session": session_json,
+                "member": this.member,
+                "secrets": [secrets.sender_offset.to_hex(), secrets.script_nonce.to_hex(), secrets.metadata_nonce.to_hex()],
+                "reveal": reveal_to_json(&committed.public_shares()),
+                "commitment": commitment_to_json(&committed.commitment()),
+            }));
             this.state = SignerState::Committed(committed);
             Ok(response)
         })
@@ -882,6 +898,9 @@ impl WasmVaultSigner {
                 .reveal(commitments)
                 .ok_or_else(|| fail("commitment reveal rejected"))?;
             let response = reveal_to_json(&revealed.public_shares()).to_string();
+            if let Some(saved) = this.saved.as_mut() {
+                saved["commitments"] = Value::from(commitments_json);
+            }
             this.state = SignerState::Revealed(revealed);
             Ok(response)
         })
@@ -963,6 +982,9 @@ impl WasmVaultSigner {
                 .approve_optional(&reveals, &proposal, &input_mask, receipt.as_ref())
                 .ok_or_else(|| fail("approval rejected"))?;
             let response = check_sig_to_json(&approved.gate_signature()).to_string();
+            if let Some(saved) = this.saved.as_mut() {
+                saved["approval"] = json!({ "proposal": proposal_json, "receipt": receipt_json, "reveals": reveals_json, "gate": check_sig_to_json(&approved.gate_signature()) });
+            }
             this.state = SignerState::Approved(approved);
             Ok(response)
         })
@@ -983,9 +1005,98 @@ impl WasmVaultSigner {
                 .sign(&gates)
                 .ok_or_else(|| fail("partial signature rejected"))?;
             let response = partial_to_json(&partial).to_string();
+            // The one-time secrets are gone for good; what remains to keep is the partial itself.
+            this.saved = Some(json!({ "v": 1, "stage": "signed" }));
             this.state = SignerState::Signed;
             Ok(response)
         })
+    }
+
+    /// This round's state, for sealed storage so the round can continue after the page closes. It holds
+    /// one-time secrets: store it sealed, and store it BEFORE posting what the step that produced it made,
+    /// so a restored signer can only ever repeat an output, never make a second, different one. After
+    /// `sign` it holds no secrets. Fails when no round has started.
+    #[wasm_bindgen(js_name = exportRound)]
+    pub fn export_round(&self) -> Result<String, String> {
+        let stage = match self.state {
+            SignerState::Idle => return Err(fail("no round in progress")),
+            SignerState::Committed(_) => "committed",
+            SignerState::Revealed(_) => "revealed",
+            SignerState::Approved(_) => "approved",
+            SignerState::Signed => "signed",
+        };
+        let mut saved = self.saved.clone().ok_or_else(|| fail("no round in progress"))?;
+        saved["stage"] = Value::from(stage);
+        Ok(saved.to_string())
+    }
+
+    /// Continues a round from `exportRound`'s record. The signer must be bound (and given its audit
+    /// secret and the input mask, as for `approve`). Every stored part is checked again: the public
+    /// shares against the secrets, the commitment against this member's key, and an approval by
+    /// reviewing the proposal again. Returns the stage reached.
+    #[wasm_bindgen(js_name = importRound)]
+    pub fn import_round(&mut self, record: &str) -> Result<String, String> {
+        if record.len() > 1024 * 1024 {
+            return Err(fail("round record too large"));
+        }
+        let value: Value = serde_json::from_str(record).map_err(|e| js_err("invalid round record", e))?;
+        if value["v"] != 1 {
+            return Err(fail("unknown round record version"));
+        }
+        self.require_policy()?;
+        self.cache.clear();
+        if value["stage"] == "signed" {
+            self.state = SignerState::Signed;
+            self.saved = Some(json!({ "v": 1, "stage": "signed" }));
+            return Ok("signed".into());
+        }
+        let session = value["session"].as_str().ok_or_else(|| fail("round record has no session"))?;
+        if value["member"].as_u64() != Some(self.member as u64) {
+            return Err(fail("round record is for another member"));
+        }
+        let (_, round) = self.parse_session(session)?;
+        let key = round
+            .policy()
+            .signer_secret(round.quorum(), self.member, &self.key)
+            .ok_or_else(|| fail("this member is not in the quorum"))?;
+        let secrets = value["secrets"].as_array().filter(|a| a.len() == 3).ok_or_else(|| fail("round record secrets"))?;
+        let secret = |i: usize| -> Result<PrivateKey, String> {
+            let key = parse_key_hex("round secret", secrets[i].as_str().ok_or_else(|| fail("round record secrets"))?)?;
+            if key == PrivateKey::default() {
+                return Err(fail("round secret must not be zero"));
+            }
+            Ok(key)
+        };
+        let round_secrets = super::round::RoundSecrets { sender_offset: secret(0)?, script_nonce: secret(1)?, metadata_nonce: secret(2)? };
+        let committed = round
+            .restore_committed(self.member, key, round_secrets, reveal_from_json(&value["reveal"])?, commitment_from_json(&value["commitment"])?)
+            .ok_or_else(|| fail("round record does not match this signer"))?;
+        let threshold = self.require_policy()?.threshold();
+        let Some(commitments_json) = value["commitments"].as_str() else {
+            self.state = SignerState::Committed(committed);
+            self.saved = Some(value);
+            return Ok("committed".into());
+        };
+        let commitments = parse_exact(commitments_json, threshold, "commitments", commitment_from_json)?;
+        let revealed = committed.reveal(commitments).ok_or_else(|| fail("round record commitments rejected"))?;
+        let approval = &value["approval"];
+        if approval.is_null() {
+            self.state = SignerState::Revealed(revealed);
+            self.saved = Some(value);
+            return Ok("revealed".into());
+        }
+        let proposal_json = approval["proposal"].as_str().ok_or_else(|| fail("round record approval"))?;
+        let proposal: Transaction = serde_json::from_str(proposal_json).map_err(|e| js_err("invalid proposal", e))?;
+        let receipt = optional_receipt(approval["receipt"].as_str().ok_or_else(|| fail("round record approval"))?)?;
+        let reveals = parse_exact(approval["reveals"].as_str().ok_or_else(|| fail("round record approval"))?, threshold, "reveals", reveal_from_json)?;
+        let gate = check_sig_from_json(&approval["gate"])?;
+        let input_mask = self.input_mask.clone().ok_or_else(|| fail("input mask not imported"))?;
+        let approved = revealed
+            .restore_approved(&reveals, &proposal, &input_mask, receipt.as_ref(), gate)
+            .ok_or_else(|| fail("round record approval rejected"))?;
+        self.state = SignerState::Approved(approved);
+        self.saved = Some(value);
+        Ok("approved".into())
     }
 }
 

@@ -396,9 +396,69 @@ pub struct CommittedSigner {
     commitment: VaultCommitment,
 }
 
+/// A signer's one-time secrets for one round, for sealed storage between visits (see
+/// `VaultRound::restore_committed`). Each must be used for at most one signature.
+pub struct RoundSecrets {
+    pub sender_offset: PrivateKey,
+    pub script_nonce: PrivateKey,
+    pub metadata_nonce: PrivateKey,
+}
+
+impl VaultRound {
+    /// Rebuilds a committed signer from stored state. Every public part must follow from the stored
+    /// secrets and be the commitment this signer made, or nothing is restored: a stored record that was
+    /// changed cannot make the signer reveal or sign anything it did not commit to.
+    pub fn restore_committed(
+        &self,
+        member: usize,
+        key: PrivateKey,
+        secrets: RoundSecrets,
+        reveal: VaultReveal,
+        commitment: VaultCommitment,
+    ) -> Option<CommittedSigner> {
+        let slot = self.quorum.iter().position(|&m| m == member)?;
+        if self.policy.signer_public(&self.quorum, member)? != UncompressedPublicKey::from_secret_key(&key) {
+            return None;
+        }
+        let view = self.recipient.public_view_key()?.to_public_key().ok()?;
+        if reveal.sender_offset != UncompressedPublicKey::from_secret_key(&secrets.sender_offset)
+            || reveal.script_nonce != UncompressedPublicKey::from_secret_key(&secrets.script_nonce)
+            || reveal.metadata_nonce != UncompressedPublicKey::from_secret_key(&secrets.metadata_nonce)
+            || !reveal.dh_proof.verify(&self.context, &view, &reveal.sender_offset, &reveal.dh_share)
+            || commitment.hash != reveal.digest(&self.context)
+            || !self.verify_commitment(slot, &commitment)
+        {
+            return None;
+        }
+        Some(CommittedSigner {
+            round: self.clone(),
+            member,
+            key,
+            sender_offset: secrets.sender_offset,
+            script_nonce: secrets.script_nonce,
+            metadata_nonce: secrets.metadata_nonce,
+            reveal,
+            commitment,
+        })
+    }
+}
+
 impl CommittedSigner {
     pub fn commitment(&self) -> VaultCommitment {
         self.commitment.clone()
+    }
+
+    /// The one-time secrets, for sealed storage only.
+    pub fn secrets(&self) -> RoundSecrets {
+        RoundSecrets {
+            sender_offset: self.sender_offset.clone(),
+            script_nonce: self.script_nonce.clone(),
+            metadata_nonce: self.metadata_nonce.clone(),
+        }
+    }
+
+    pub fn public_shares(&self) -> VaultReveal {
+        self.reveal.clone()
     }
 
     pub fn reveal(self, commitments: Vec<VaultCommitment>) -> Option<RevealedSigner> {
@@ -474,6 +534,32 @@ impl RevealedSigner {
             proposal: proposal.clone(),
             reveals: reveals.to_vec(),
             gate: CompressedCheckSigSchnorrSignature::new_from_schnorr(signature),
+        })
+    }
+}
+
+impl RevealedSigner {
+    /// Rebuilds an approved signer from stored state: the proposal is reviewed again exactly as
+    /// `approve` does, and the stored gate must be this signer's own signature. Nothing new is signed.
+    pub fn restore_approved(
+        self,
+        reveals: &[VaultReveal],
+        proposal: &Transaction,
+        input_mask: &PrivateKey,
+        receipt: Option<&WalletMessageSchnorrSignature>,
+        gate: CompressedCheckSigSchnorrSignature,
+    ) -> Option<ApprovedSigner> {
+        let review = self.committed.round.verify_proposal(&self.commitments, reveals, proposal, input_mask, receipt)?;
+        let public = UncompressedPublicKey::from_secret_key(&self.committed.key);
+        if !gate.to_schnorr_signature().ok()?.verify(&public, self.committed.round.policy.id().as_bytes()) {
+            return None;
+        }
+        Some(ApprovedSigner {
+            approved: self.committed,
+            review,
+            proposal: proposal.clone(),
+            reveals: reveals.to_vec(),
+            gate,
         })
     }
 }
