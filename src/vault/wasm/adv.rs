@@ -278,6 +278,51 @@ fn adv_bad_partials_rejected_and_assembler_state() {
     assert!(f.asm.finalize(&f.proposal, &receipt, &gates, &(honest.clone() + " "), &f.reveals, &f.commitments, 10).is_err());
 }
 
+// ---- F2: a failed finalize can name the signer who sent the bad partial ----
+#[test]
+fn adv_bad_partials_are_blamed_on_the_right_member() {
+    let amount = 4_999_000;
+    let mut f = flow([0, 1], amount, 1000, 18);
+    let receipt = f.receipt(amount);
+    let ga = f.signers[0].approve(&f.proposal, &receipt, &f.reveals).unwrap();
+    let gb = f.signers[1].approve(&f.proposal, &receipt, &f.reveals).unwrap();
+    let gates = pack(&[ga, gb]);
+    let pa = f.signers[0].sign(&gates).unwrap();
+    let pb = f.signers[1].sign(&gates).unwrap();
+    let blame = |f: &Flow, partials: &str| -> Vec<usize> {
+        serde_json::from_str(&f.asm.bad_partials(&f.proposal, &receipt, &gates, partials, &f.reveals, &f.commitments).unwrap()).unwrap()
+    };
+    assert!(blame(&f, &pack(&[pa.clone(), pb.clone()])).is_empty(), "honest partials: nobody is blamed");
+    // a tampered partial blames its sender and only its sender
+    let tamper = |p: &str| {
+        let mut v: Value = serde_json::from_str(p).unwrap();
+        v["pairedOffsetHex"] = json!("01".to_string() + &"0".repeat(62));
+        v.to_string()
+    };
+    assert_eq!(blame(&f, &pack(&[tamper(&pa), pb.clone()])), vec![0]);
+    assert_eq!(blame(&f, &pack(&[pa.clone(), tamper(&pb)])), vec![1]);
+    assert_eq!(blame(&f, &pack(&[tamper(&pa), tamper(&pb)])), vec![0, 1]);
+    // swapped partials: each slot holds the other signer's partial, so both fail
+    assert_eq!(blame(&f, &pack(&[pb.clone(), pa.clone()])), vec![0, 1]);
+    // a partial from another round is blamed on the slot that carried it
+    let mut other = flow([0, 1], amount, 1000, 19);
+    let orc = other.receipt(amount);
+    let oa = other.signers[0].approve(&other.proposal, &orc, &other.reveals).unwrap();
+    let ob = other.signers[1].approve(&other.proposal, &orc, &other.reveals).unwrap();
+    let opa = other.signers[0].sign(&pack(&[oa, ob])).unwrap();
+    assert_eq!(blame(&f, &pack(&[opa, pb.clone()])), vec![0]);
+    // blaming must not consume the one-time nonces: an honest finalize still works afterwards
+    let tx = f.asm.finalize(&f.proposal, &receipt, &gates, &pack(&[pa, pb]), &f.reveals, &f.commitments, 10).unwrap();
+    WasmVaultAssembler::validate_final(&f.record, &tx, 10).unwrap();
+    // if the round itself is broken (a wrong gate set), nobody can be blamed
+    let wrong_gates = pack(&[gates_first(&gates), gates_first(&gates)]);
+    assert!(other.asm.bad_partials(&f.proposal, &receipt, &wrong_gates, &pack(&[]), &f.reveals, &f.commitments).is_err());
+}
+
+fn gates_first(gates: &str) -> String {
+    serde_json::from_str::<Vec<Value>>(gates).unwrap()[0].to_string()
+}
+
 // ---- G: binding ----
 #[test]
 fn adv_bind_rejects_wrong_slot_and_foreign_policy() {

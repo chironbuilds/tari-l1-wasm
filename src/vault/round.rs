@@ -251,7 +251,7 @@ impl VaultRound {
     pub fn commit(&self, member: usize, key: PrivateKey) -> Option<CommittedSigner> {
         let public_key = UncompressedPublicKey::from_secret_key(&key);
         if !self.quorum.contains(&member)
-            || self.policy.members.get(member)?.to_public_key().ok()? != public_key
+            || self.policy.signer_public(&self.quorum, member)? != public_key
         {
             return None;
         }
@@ -288,7 +288,7 @@ impl VaultRound {
     }
 
     fn verify_commitment(&self, slot: usize, commitment: &VaultCommitment) -> bool {
-        let Ok(key) = self.policy.members[self.quorum[slot]].to_public_key() else {
+        let Some(key) = self.policy.signer_public(&self.quorum, self.quorum[slot]) else {
             return false;
         };
         commitment.context == self.context

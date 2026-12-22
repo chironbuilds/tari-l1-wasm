@@ -22,6 +22,9 @@
 
 pub mod round;
 pub mod wasm;
+pub mod dkg;
+#[cfg(test)]
+mod frost_spike;
 
 use sha2::{Digest, Sha512};
 use tari_common::configuration::Network;
@@ -56,7 +59,29 @@ pub struct VaultPolicy {
     /// Optional audit public key. When present it is committed to by the policy id, so the script
     /// (which carries the policy id) commits to it. See `audit_open` for what its secret can do.
     audit: Option<CompressedPublicKey>,
+    /// Set for a threshold (FROST-keyed) vault: the single group key the chain sees. `members` then
+    /// holds each member's public share (identifier = index + 1), not an independent signing key.
+    group: Option<CompressedPublicKey>,
     id: FixedHash,
+}
+
+/// The Lagrange coefficient at zero for `who` among the identifiers `ids` (all distinct, non-zero).
+fn lagrange_at_zero(ids: &[u64], who: u64) -> Option<PrivateKey> {
+    if who == 0 || !ids.contains(&who) {
+        return None;
+    }
+    let mut num = PrivateKey::from(1u64);
+    let mut den = PrivateKey::from(1u64);
+    for &j in ids {
+        if j == 0 {
+            return None;
+        }
+        if j != who {
+            num = &num * &PrivateKey::from(j);
+            den = &den * &(&PrivateKey::from(j) - &PrivateKey::from(who));
+        }
+    }
+    Some(&num * &den.invert()?)
 }
 
 impl VaultPolicy {
@@ -154,6 +179,7 @@ impl VaultPolicy {
             threshold,
             members,
             audit,
+            group: None,
             id,
         };
         for mask in 0u32..(1u32 << n) {
@@ -171,6 +197,122 @@ impl VaultPolicy {
 
     pub fn audit(&self) -> Option<&CompressedPublicKey> {
         self.audit.as_ref()
+    }
+
+    pub fn is_threshold(&self) -> bool {
+        self.group.is_some()
+    }
+
+    pub fn group(&self) -> Option<&CompressedPublicKey> {
+        self.group.as_ref()
+    }
+
+    /// The id of a threshold policy. A different, domain-separated string from the multisig ids, and it
+    /// covers the group key and every public share, so a proof made for one policy enrols no other.
+    pub fn enrollment_id_threshold(
+        network: Network,
+        threshold: usize,
+        group: &CompressedPublicKey,
+        shares: &[CompressedPublicKey],
+        audit: Option<&CompressedPublicKey>,
+    ) -> FixedHash {
+        let list = shares.iter().map(|s| s.to_hex()).collect::<Vec<_>>().join(":");
+        let mut message = format!(
+            "outruna-tari-vault-policy-v3-threshold:{}:{}:{}:{}:{}",
+            network.as_byte(),
+            threshold,
+            shares.len(),
+            group.to_hex(),
+            list
+        );
+        if let Some(audit) = audit {
+            message.push_str(&format!(":audit:{}", audit.to_hex()));
+        }
+        FixedHash::from_hex(&blake2b_256_hex(message.as_bytes())).expect("32-byte digest")
+    }
+
+    /// Builds a threshold policy from the output of a key generation: the group key and each member's
+    /// public share (identifier = position + 1). Every member proves possession of their share over the
+    /// policy id, the shares must be distinct, and *every* m-subset of them must interpolate to exactly
+    /// the group key, which holds only if all shares lie on one polynomial of degree m - 1 through it.
+    pub fn enroll_threshold(
+        network: Network,
+        threshold: usize,
+        group: CompressedPublicKey,
+        shares: Vec<CompressedPublicKey>,
+        audit: Option<CompressedPublicKey>,
+        proofs: &[WalletMessageSchnorrSignature],
+    ) -> Option<Self> {
+        let n = shares.len();
+        if threshold < 2 || threshold > n || n > MAX_VAULT_MEMBERS || proofs.len() != n {
+            return None;
+        }
+        let group_point = group.to_public_key().ok()?;
+        if group_point == Default::default() {
+            return None;
+        }
+        for (i, share) in shares.iter().enumerate() {
+            if share.to_public_key().ok()? == Default::default() || shares[..i].contains(share) || *share == group {
+                return None;
+            }
+        }
+        if let Some(audit) = &audit {
+            if audit.to_public_key().ok()? == Default::default() || shares.contains(audit) || *audit == group {
+                return None;
+            }
+        }
+        let id = Self::enrollment_id_threshold(network, threshold, &group, &shares, audit.as_ref());
+        for (share, proof) in shares.iter().zip(proofs) {
+            let key = share.to_public_key().ok()?;
+            if *proof.get_public_nonce() == Default::default() || !proof.verify(&key, id.as_bytes()) {
+                return None;
+            }
+        }
+        for mask in 0u32..(1u32 << n) {
+            if mask.count_ones() as usize != threshold {
+                continue;
+            }
+            let ids: Vec<u64> = (0..n).filter(|i| mask & (1 << i) != 0).map(|i| i as u64 + 1).collect();
+            let mut sum = UncompressedPublicKey::default();
+            for &id_value in &ids {
+                let lambda = lagrange_at_zero(&ids, id_value)?;
+                sum = sum + &shares[id_value as usize - 1].to_public_key().ok()? * &lambda;
+            }
+            if sum != group_point {
+                return None;
+            }
+        }
+        Some(Self { network, threshold, members: shares, audit, group: Some(group), id })
+    }
+
+    fn lagrange_for(&self, quorum: &[usize], member: usize) -> Option<PrivateKey> {
+        let ids: Vec<u64> = quorum.iter().map(|i| *i as u64 + 1).collect();
+        lagrange_at_zero(&ids, member as u64 + 1)
+    }
+
+    /// The public key a signer must sign with in the given quorum: the member's own key in a multisig
+    /// vault; in a threshold vault the member's public share weighted by its Lagrange coefficient for
+    /// this quorum, so the quorum's keys add up to the group key.
+    pub fn signer_public(&self, quorum: &[usize], member: usize) -> Option<UncompressedPublicKey> {
+        let base = self.members.get(member)?.to_public_key().ok()?;
+        if self.group.is_none() {
+            return Some(base);
+        }
+        if !quorum.contains(&member) {
+            return None;
+        }
+        Some(&base * &self.lagrange_for(quorum, member)?)
+    }
+
+    /// The matching secret, from the member's stored secret (its own key, or its share).
+    pub fn signer_secret(&self, quorum: &[usize], member: usize, stored: &PrivateKey) -> Option<PrivateKey> {
+        if self.group.is_none() {
+            return Some(stored.clone());
+        }
+        if !quorum.contains(&member) {
+            return None;
+        }
+        Some(&self.lagrange_for(quorum, member)? * stored)
     }
 
     /// The Diffie-Hellman point between `secret` and `point`, compressed.
@@ -268,6 +410,9 @@ impl VaultPolicy {
         if set.len() != self.threshold || !set.windows(2).all(|pair| pair[0] < pair[1]) {
             return None;
         }
+        if let Some(group) = &self.group {
+            return set.iter().all(|i| *i < self.members.len()).then(|| group.clone());
+        }
         let mut key = UncompressedPublicKey::default();
         for index in set {
             key = key + self.members.get(*index)?.to_public_key().ok()?;
@@ -276,6 +421,10 @@ impl VaultPolicy {
     }
 
     pub fn script(&self) -> Result<TariScript, tari_script::ScriptError> {
+        // A threshold vault looks like an ordinary single-key output: one public key, signed once.
+        if let Some(group) = &self.group {
+            return TariScript::new(vec![Opcode::PushPubKey(Box::new(group.clone()))]);
+        }
         TariScript::new(vec![Opcode::CheckMultiSigVerifyAggregatePubKey(
             self.threshold as u8,
             self.members.len() as u8,

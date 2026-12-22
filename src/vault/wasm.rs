@@ -430,8 +430,16 @@ pub(crate) fn parse_policy_record(record: &str) -> Result<VaultPolicy, String> {
         Some(Value::String(hex)) => Some(parse_compressed_pub_hex("audit public key", hex)?),
         Some(_) => return Err(fail("invalid audit key")),
     };
-    VaultPolicy::enroll_with_audit(network, threshold, members, audit, &proofs)
-        .ok_or_else(|| fail("policy enrollment rejected"))
+    // A threshold vault: `members` are the members' public shares and `groupKeyHex` is the group key.
+    match value.get("groupKeyHex") {
+        None | Some(Value::Null) => VaultPolicy::enroll_with_audit(network, threshold, members, audit, &proofs),
+        Some(Value::String(hex)) => {
+            let group = parse_compressed_pub_hex("group key", hex)?;
+            VaultPolicy::enroll_threshold(network, threshold, group, members, audit, &proofs)
+        }
+        Some(_) => return Err(fail("invalid group key")),
+    }
+    .ok_or_else(|| fail("policy enrollment rejected"))
 }
 
 struct SessionFields {
@@ -775,6 +783,24 @@ impl WasmVaultSigner {
         Ok(wallet_sig_to_json(&signature).to_string())
     }
 
+    /// A member's proof of possession for a threshold policy: signed with this signer's share over the
+    /// threshold policy id, which covers the group key and every public share. `audit_key_hex` may be empty.
+    #[wasm_bindgen(js_name = enrollmentProofThreshold)]
+    pub fn enrollment_proof_threshold(&self, shares_json: &str, threshold: u32, group_key_hex: &str, audit_key_hex: &str) -> Result<String, String> {
+        let value: Value = serde_json::from_str(shares_json).map_err(|e| js_err("invalid shares", e))?;
+        let shares = parse_members(value.as_array().ok_or_else(|| fail("shares must be an array"))?)?;
+        let threshold = parse_threshold(&Value::from(threshold))?;
+        if threshold > shares.len() {
+            return Err(fail("invalid policy threshold"));
+        }
+        let group = parse_compressed_pub_hex("group key", group_key_hex)?;
+        let audit = if audit_key_hex.is_empty() { None } else { Some(parse_compressed_pub_hex("audit public key", audit_key_hex)?) };
+        let id = VaultPolicy::enrollment_id_threshold(self.network, threshold, &group, &shares, audit.as_ref());
+        let signature = WalletMessageSchnorrSignature::sign(&self.key, id.as_bytes(), &mut rand::rng())
+            .map_err(|e| js_err("enrollment proof failed", e))?;
+        Ok(wallet_sig_to_json(&signature).to_string())
+    }
+
     /// Gives this signer the vault's audit secret. It must match the audit key in the bound policy.
     /// With it the signer checks, before approving, that any change output can be read with the
     /// audit key. Without it, a signer refuses any sweep with change under an audit policy.
@@ -829,9 +855,12 @@ impl WasmVaultSigner {
             if member_key != UncompressedPublicKey::from_secret_key(&this.key) {
                 return Err(fail("member key mismatch"));
             }
-            let committed = round
-                .commit(this.member, this.key.clone())
-                .ok_or_else(|| fail("commit rejected"))?;
+            // In a threshold vault the signer signs with its share weighted for this quorum.
+            let key = round
+                .policy()
+                .signer_secret(round.quorum(), this.member, &this.key)
+                .ok_or_else(|| fail("this member is not in the quorum"))?;
+            let committed = round.commit(this.member, key).ok_or_else(|| fail("commit rejected"))?;
             let response = commitment_to_json(&committed.commitment()).to_string();
             this.state = SignerState::Committed(committed);
             Ok(response)
@@ -1174,6 +1203,33 @@ impl WasmVaultAssembler {
             })
             .to_string(),
         ))
+    }
+
+    /// Names the members whose partial signature does not verify, as a JSON array of policy member
+    /// indexes (empty when all verify). Fails if the round itself does not verify. Public data only;
+    /// it does not use or consume the one-time nonces, so it is safe to call after a failed `finalize`.
+    #[wasm_bindgen(js_name = badPartials)]
+    pub fn bad_partials(
+        &self,
+        proposal_json: &str,
+        receipt_json: &str,
+        gates_json: &str,
+        partials_json: &str,
+        reveals_json: &str,
+        commitments_json: &str,
+    ) -> Result<String, String> {
+        let proposal: Transaction = serde_json::from_str(proposal_json).map_err(|e| js_err("invalid proposal", e))?;
+        let receipt = optional_receipt(receipt_json)?;
+        let gates = parse_exact(gates_json, self.policy.threshold(), "gates", check_sig_from_json)?;
+        let partials = parse_exact(partials_json, self.policy.threshold(), "partials", partial_from_json)?;
+        let reveals = parse_exact(reveals_json, self.policy.threshold(), "reveals", reveal_from_json)?;
+        let commitments = parse_exact(commitments_json, self.policy.threshold(), "commitments", commitment_from_json)?;
+        let input_mask = self.input_mask.as_ref().ok_or_else(|| fail("input mask not imported"))?;
+        let bad = self
+            .round
+            .bad_partials(&commitments, &reveals, &proposal, input_mask, receipt.as_ref(), &gates, &partials)
+            .ok_or_else(|| fail("the round does not verify, so no partial can be blamed"))?;
+        Ok(serde_json::to_string(&bad).map_err(|e| js_err("blame", e))?)
     }
 
     /// Gives the assembler the vault's audit secret. `finalize` re-runs the same review as a signer,

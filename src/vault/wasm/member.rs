@@ -79,3 +79,22 @@ fn the_relay_token_is_derived_per_vault_and_differs_from_the_signing_key() {
     assert_ne!(token, wallet.vault_relay_token(&"cd".repeat(32)).ok().unwrap());
     assert_ne!(token, WasmVaultSigner::from_wallet(&wallet, &vid).unwrap().export_secret_key_hex());
 }
+
+#[test]
+fn backup_keys_and_ids_are_stable_per_seed_and_unrelated_to_everything_else() {
+    let a = WasmWallet::new("esmeralda").unwrap();
+    let b = WasmWallet::new("esmeralda").unwrap();
+    let key = |w: &WasmWallet, i: u32| w.vault_backup_key(i).unwrap();
+    let id = |w: &WasmWallet, i: u32| w.vault_backup_id(i).unwrap();
+    assert_eq!(key(&a, 0), key(&a, 0), "same seed and index: same key");
+    assert_eq!(id(&a, 3), id(&a, 3));
+    assert!(key(&a, 0) != key(&a, 1) && id(&a, 0) != id(&a, 1), "different index: different key and id");
+    assert!(key(&a, 0) != key(&b, 0) && id(&a, 0) != id(&b, 0), "different wallet: different key and id");
+    assert!(key(&a, 0) != id(&a, 0), "the name of a backup does not reveal its key");
+    assert_eq!(key(&a, 0).len(), 64);
+    // unrelated to the member signing key of any vault and to the relay token
+    let vault = "ab".repeat(32);
+    let signer = a.derive_vault_signing_key(&vault).unwrap().to_hex();
+    assert!(key(&a, 0) != signer && id(&a, 0) != signer);
+    assert!(a.derive_vault_signing_key(&vault).unwrap().to_hex() != key(&a, 0));
+}

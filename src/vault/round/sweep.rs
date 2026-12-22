@@ -505,11 +505,23 @@ impl VaultRound {
         }
         let script = self.policy.script().ok()?;
         let quorum = self.policy.quorum(&self.quorum)?;
-        let stack = ExecutionStack::new(gates.iter().cloned().map(StackItem::Signature).collect());
-        if script.execute(&stack).ok()? != StackItem::PublicKey(quorum.clone()) {
+        if reveals.len() != self.quorum.len() || gates.len() != self.quorum.len() {
             return None;
         }
-        if reveals.len() != self.quorum.len() || gates.len() != self.quorum.len() {
+        // A multisig vault puts each signer's gate signature on the stack and the script checks them. A
+        // threshold vault's script takes no input, so the gates stay off chain and are checked here.
+        let stack = if self.policy.is_threshold() {
+            for (slot, gate) in gates.iter().enumerate() {
+                let key = self.policy.signer_public(&self.quorum, self.quorum[slot])?;
+                if !gate.to_schnorr_signature().ok()?.verify(&key, self.policy.id().as_bytes()) {
+                    return None;
+                }
+            }
+            ExecutionStack::new(vec![])
+        } else {
+            ExecutionStack::new(gates.iter().cloned().map(StackItem::Signature).collect())
+        };
+        if script.execute(&stack).ok()? != StackItem::PublicKey(quorum.clone()) {
             return None;
         }
         let mut script_sum = UncompressedPublicKey::default();
@@ -593,27 +605,70 @@ impl VaultRound {
             return None;
         }
         for (slot, partial) in partials.iter().enumerate() {
-            let key = self.policy.members[self.quorum[slot]]
-                .to_public_key()
-                .ok()?;
-            let reveal = &reveals[slot];
-            let script = partial.script.to_schnorr_signature().ok()?;
-            let metadata = partial.metadata.to_schnorr_signature().ok()?;
-            if *partial.approval.get_public_nonce() == Default::default()
-                || !partial.approval.verify(&key, approval.as_bytes())
-                || script.get_public_nonce() != &reveal.script_nonce
-                || metadata.get_public_nonce() != &reveal.metadata_nonce
-                || !script.verify_raw_uniform(&key, &challenges.script)
-                || !metadata.verify_raw_uniform(&reveal.sender_offset, &challenges.metadata)
-                || UncompressedPublicKey::from_secret_key(&partial.paired_offset)
-                    != &key - &reveal.sender_offset
-            {
+            if !self.partial_is_valid(slot, partial, reveals, &challenges, &approval) {
                 return None;
             }
         }
         let result = self.assemble(proposal, input_mask, reveals, partials, nonces, challenges)?;
         Self::validate(&self.policy, &result, height)?;
         Some(result)
+    }
+
+    /// One signer's partial, checked against that signer's own key and revealed nonces. This is the
+    /// check `finalize` runs on every partial; it is separate so a failure can be pinned on a signer.
+    fn partial_is_valid(
+        &self,
+        slot: usize,
+        partial: &VaultPartial,
+        reveals: &[VaultReveal],
+        challenges: &Challenges,
+        approval: &FixedHash,
+    ) -> bool {
+        let check = || -> Option<bool> {
+            let key = self.policy.signer_public(&self.quorum, *self.quorum.get(slot)?)?;
+            let reveal = reveals.get(slot)?;
+            let script = partial.script.to_schnorr_signature().ok()?;
+            let metadata = partial.metadata.to_schnorr_signature().ok()?;
+            Some(
+                *partial.approval.get_public_nonce() != Default::default()
+                    && partial.approval.verify(&key, approval.as_bytes())
+                    && script.get_public_nonce() == &reveal.script_nonce
+                    && metadata.get_public_nonce() == &reveal.metadata_nonce
+                    && script.verify_raw_uniform(&key, &challenges.script)
+                    && metadata.verify_raw_uniform(&reveal.sender_offset, &challenges.metadata)
+                    && UncompressedPublicKey::from_secret_key(&partial.paired_offset) == &key - &reveal.sender_offset,
+            )
+        };
+        check().unwrap_or(false)
+    }
+
+    /// Which signers sent a partial that does not verify, as policy member indexes. `None` if the
+    /// round itself (proposal, reveals, gates) does not verify, in which case no partial can be
+    /// blamed. An empty list means every partial checked out. Only public data is used.
+    pub fn bad_partials(
+        &self,
+        commitments: &[VaultCommitment],
+        reveals: &[VaultReveal],
+        proposal: &Transaction,
+        input_mask: &PrivateKey,
+        receipt: Option<&WalletMessageSchnorrSignature>,
+        gates: &[CompressedCheckSigSchnorrSignature],
+        partials: &[VaultPartial],
+    ) -> Option<Vec<usize>> {
+        let review = self.verify_proposal(commitments, reveals, proposal, input_mask, receipt)?;
+        let challenges = self.challenges(proposal, reveals, gates)?;
+        let approval = challenges.approval_digest(&self.context, review.session_id());
+        if partials.len() != self.quorum.len() {
+            return None;
+        }
+        Some(
+            partials
+                .iter()
+                .enumerate()
+                .filter(|(slot, partial)| !self.partial_is_valid(*slot, partial, reveals, &challenges, &approval))
+                .map(|(slot, _)| self.quorum[slot])
+                .collect(),
+        )
     }
 
     pub(crate) fn validate(policy: &VaultPolicy, proposal: &Transaction, height: u64) -> Option<()> {

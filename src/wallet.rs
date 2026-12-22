@@ -1889,6 +1889,31 @@ impl WasmWallet {
     }
 }
 
+#[wasm_bindgen]
+impl WasmWallet {
+    /// The key that encrypts this wallet's `index`-th vault backup. Derived from the seed with a
+    /// one-way, domain-separated hash, so the same seed always gets the same key back, it is unrelated
+    /// to every signing key, and it is never stored. Returns 32 bytes as hex.
+    #[wasm_bindgen(js_name = vaultBackupKey)]
+    pub fn vault_backup_key(&self, index: u32) -> Result<String, JsValue> {
+        let scalar = self
+            .derive_vault_scalar(b"outruna-vault-backup-key-v1", &format!("{index:08x}"))
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(crate::hashing::blake2b_256_hex(scalar.as_bytes()))
+    }
+
+    /// The public name of this wallet's `index`-th backup: a hash that links to neither the vault nor the
+    /// address, so a stored backup cannot be tied to its owner by anyone who lacks the seed. A restoring
+    /// wallet does not know its vault ids, so it tries index 0, 1, 2 until it finds none.
+    #[wasm_bindgen(js_name = vaultBackupId)]
+    pub fn vault_backup_id(&self, index: u32) -> Result<String, JsValue> {
+        let scalar = self
+            .derive_vault_scalar(b"outruna-vault-backup-id-v1", &format!("{index:08x}"))
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(crate::hashing::blake2b_256_hex(scalar.as_bytes()))
+    }
+}
+
 /// The vault's audit key pair, derived from the sealing key `K` (which every member holds and the
 /// relay never sees) and the vault id. Every member derives the same pair, so nothing has to be
 /// agreed or delivered. The audit secret cannot be used to recover `K` (one-way hash), and it is a

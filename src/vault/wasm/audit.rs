@@ -7,10 +7,10 @@ use tari_transaction_components::transaction_components::{EncryptedData, MemoFie
 use tari_common_types::types::CompressedCommitment;
 use tari_common_types::types::CommitmentFactory;
 
-const DEPOSIT: u64 = 5_000_000;
-const FEE: u64 = 1000;
+pub(super) const DEPOSIT: u64 = 5_000_000;
+pub(super) const FEE: u64 = 1000;
 
-fn audit_pair() -> (PrivateKey, CompressedPublicKey) {
+pub(super) fn audit_pair() -> (PrivateKey, CompressedPublicKey) {
     let secret = PrivateKey::random(&mut rand::rng());
     let public = CompressedPublicKey::from_secret_key(&secret);
     (secret, public)
@@ -38,14 +38,14 @@ fn audit_record(policy: &VaultPolicy, members: &[PrivateKey]) -> String {
     value.to_string()
 }
 
-struct World {
-    secret: PrivateKey,
-    policy: VaultPolicy,
-    members: Vec<PrivateKey>,
-    record: String,
+pub(super) struct World {
+    pub(super) secret: PrivateKey,
+    pub(super) policy: VaultPolicy,
+    pub(super) members: Vec<PrivateKey>,
+    pub(super) record: String,
 }
 
-fn world(m: usize, n: usize) -> World {
+pub(super) fn world(m: usize, n: usize) -> World {
     let (secret, public) = audit_pair();
     let members = sorted_members(n);
     let policy = enroll_audit(m, &members, &public).unwrap();
@@ -53,11 +53,11 @@ fn world(m: usize, n: usize) -> World {
     World { secret, policy, members, record }
 }
 
-fn deposit(policy: &VaultPolicy, value: u64) -> (TransactionOutput, PrivateKey) {
+pub(super) fn deposit(policy: &VaultPolicy, value: u64) -> (TransactionOutput, PrivateKey) {
     crate::wallet::create_vault_input_impl(&KeyManager::new_random().unwrap(), policy, value).unwrap()
 }
 
-fn signers_with_secret(w: &World, give: bool) -> Vec<WasmVaultSigner> {
+pub(super) fn signers_with_secret(w: &World, give: bool) -> Vec<WasmVaultSigner> {
     let mut signers = signers_for(&w.policy, &w.members, &w.record);
     if give {
         for s in signers.iter_mut() {
@@ -67,20 +67,20 @@ fn signers_with_secret(w: &World, give: bool) -> Vec<WasmVaultSigner> {
     signers
 }
 
-struct Sweep {
-    signers: Vec<WasmVaultSigner>,
-    asm: WasmVaultAssembler,
-    session: String,
-    quorum: Vec<usize>,
-    reveals: String,
-    commitments: String,
-    proposal: String,
-    mask: String,
-    wallet: WasmWallet,
-    recipient: String,
+pub(super) struct Sweep {
+    pub(super) signers: Vec<WasmVaultSigner>,
+    pub(super) asm: WasmVaultAssembler,
+    pub(super) session: String,
+    pub(super) quorum: Vec<usize>,
+    pub(super) reveals: String,
+    pub(super) commitments: String,
+    pub(super) proposal: String,
+    pub(super) mask: String,
+    pub(super) wallet: WasmWallet,
+    pub(super) recipient: String,
 }
 
-fn sweep(w: &World, signers: Vec<WasmVaultSigner>, quorum: &[usize], tag: u8, amount: u64, change: u64) -> Sweep {
+pub(super) fn sweep(w: &World, signers: Vec<WasmVaultSigner>, quorum: &[usize], tag: u8, amount: u64, change: u64) -> Sweep {
     let (input, mask) = deposit(&w.policy, DEPOSIT);
     let input_json = serde_json::to_string(&input).unwrap();
     let mask = mask.to_hex();
@@ -112,13 +112,13 @@ fn sweep(w: &World, signers: Vec<WasmVaultSigner>, quorum: &[usize], tag: u8, am
 }
 
 impl Sweep {
-    fn receipt(&self, amount: u64) -> String {
+    pub(super) fn receipt(&self, amount: u64) -> String {
         let out = self.asm.recipient_output(&self.proposal).unwrap();
         let sid = self.asm.review_session_id(&self.proposal, &self.mask).unwrap();
         self.wallet.confirm_vault_recipient(&sid, &self.recipient, &out, amount).map_err(|e| format!("{e:?}")).unwrap()
     }
 
-    fn finish(mut self, amount: u64) -> (String, WasmVaultAssembler) {
+    pub(super) fn finish(mut self, amount: u64) -> (String, WasmVaultAssembler) {
         let receipt = self.receipt(amount);
         let gates = pack(&self.quorum.iter().map(|&q| self.signers[q].approve(&self.proposal, &receipt, &self.reveals).unwrap()).collect::<Vec<_>>());
         let partials = pack(&self.quorum.iter().map(|&q| self.signers[q].sign(&gates).unwrap()).collect::<Vec<_>>());
