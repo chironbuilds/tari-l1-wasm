@@ -45,6 +45,69 @@ impl frost::rand_core::RngCore for FrostRng {
 }
 impl frost::rand_core::CryptoRng for FrostRng {}
 
+/// A deterministic byte stream for a seed-recoverable key generation: Blake2b-512 in counter mode over a
+/// 64-byte key derived from the wallet seed and the vault's whole definition. Used for `part1` only, which
+/// draws the polynomial coefficients and the proof-of-possession nonce from it. Both are then fixed
+/// functions of that key, and so is everything the proof's challenge covers (identifier, commitment, nonce
+/// point), so a rerun reproduces the identical round 1 package and never signs a different challenge with
+/// the same nonce.
+pub(crate) struct SeedRng {
+    key: [u8; 64],
+    counter: u64,
+    buf: [u8; 64],
+    pos: usize,
+}
+
+impl SeedRng {
+    pub(crate) fn new(key: [u8; 64]) -> Self {
+        SeedRng { key, counter: 0, buf: [0u8; 64], pos: 64 }
+    }
+    fn refill(&mut self) {
+        use blake2::{digest::consts::U64, Blake2b, Digest};
+        let mut h = Blake2b::<U64>::new();
+        h.update(b"outruna-vault-dkg-stream-v1");
+        h.update(self.key);
+        h.update(self.counter.to_le_bytes());
+        self.buf.copy_from_slice(&h.finalize());
+        self.counter += 1;
+        self.pos = 0;
+    }
+}
+
+impl Drop for SeedRng {
+    fn drop(&mut self) {
+        self.key = [0u8; 64];
+        self.buf = [0u8; 64];
+    }
+}
+
+impl frost::rand_core::RngCore for SeedRng {
+    fn next_u32(&mut self) -> u32 {
+        let mut b = [0u8; 4];
+        self.fill_bytes(&mut b);
+        u32::from_le_bytes(b)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut b = [0u8; 8];
+        self.fill_bytes(&mut b);
+        u64::from_le_bytes(b)
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for byte in dest.iter_mut() {
+            if self.pos == 64 {
+                self.refill();
+            }
+            *byte = self.buf[self.pos];
+            self.pos += 1;
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), frost::rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+impl frost::rand_core::CryptoRng for SeedRng {}
+
 fn id(i: u16) -> Result<frost::Identifier, String> {
     frost::Identifier::try_from(i).map_err(|_| "invalid member identifier".to_string())
 }
@@ -103,6 +166,37 @@ impl WasmDkg {
             return Err("dkg: invalid parameters".to_string());
         }
         let (secret, package) = frost::keys::dkg::part1(id(identifier as u16)?, n as u16, m as u16, FrostRng)
+            .map_err(|e| format!("dkg round 1: {e}"))?;
+        Ok(WasmDkg {
+            me: identifier as u16,
+            n: n as u16,
+            m: m as u16,
+            network,
+            round1_secret: Some(secret),
+            round1_package: package.serialize().map_err(|e| format!("dkg round 1: {e}"))?,
+            round2_secret: None,
+            round2_out: None,
+            share: None,
+        })
+    }
+
+    /// A seed-recoverable member: the same wallet and the same vault definition always give the same
+    /// contribution, so the share can be rebuilt later from the seed and the other members' packages (which
+    /// are encrypted to this member's address). `definition_hex` is the 32-byte hash of the vault's whole
+    /// definition, computed by the caller from the description every member checked; never the id alone.
+    #[wasm_bindgen(js_name = fromSeed)]
+    pub fn from_seed(wallet: &crate::wallet::WasmWallet, identifier: u32, n: u32, m: u32, definition_hex: &str) -> Result<WasmDkg, String> {
+        if m < 2 || m > n || n as usize > MAX_VAULT_MEMBERS || identifier == 0 || identifier > n {
+            return Err("dkg: invalid parameters".to_string());
+        }
+        let bytes = unhex(definition_hex)?;
+        let definition: [u8; 32] = bytes.as_slice().try_into().map_err(|_| "dkg: the vault definition hash must be 32 bytes".to_string())?;
+        if definition == [0u8; 32] {
+            return Err("dkg: invalid vault definition hash".to_string());
+        }
+        let seed = wallet.derive_vault_dkg_seed(&definition, identifier as u16, n as u16, m as u16)?;
+        let network = wallet.network_for_dkg();
+        let (secret, package) = frost::keys::dkg::part1(id(identifier as u16)?, n as u16, m as u16, SeedRng::new(seed))
             .map_err(|e| format!("dkg round 1: {e}"))?;
         Ok(WasmDkg {
             me: identifier as u16,

@@ -396,3 +396,109 @@ fn damaged_saved_state_is_refused() {
     assert!(WasmDkg::from_state(&v.to_string()).is_err(), "both secrets at once");
     assert!(WasmDkg::from_state("not json").is_err());
 }
+
+// --- seed-recoverable key generation ------------------------------------------------------------------
+
+fn def(tag: u8) -> String {
+    tari_utilities::hex::to_hex(&[tag; 32])
+}
+
+/// Runs a key setup where every member's part comes from its wallet seed and the vault definition.
+fn start_seeded(wallets: &[WasmWallet], m: usize, definition: &str) -> Run {
+    let n = wallets.len();
+    let dkgs: Vec<WasmDkg> = wallets.iter().enumerate().map(|(i, w)| WasmDkg::from_seed(w, (i + 1) as u32, n as u32, m as u32, definition).unwrap()).collect();
+    let r1: Vec<String> = dkgs.iter().map(|d| d.round1_package()).collect();
+    let mut run = Run { dkgs, r1, r2: vec![] };
+    for me in 0..n {
+        let input = others_r1(&run, me);
+        let out: Value = serde_json::from_str(&run.dkgs[me].round2(&input).unwrap()).unwrap();
+        run.r2.push(out.as_object().unwrap().iter().map(|(k, v)| (k.parse::<usize>().unwrap(), v.as_str().unwrap().to_string())).collect());
+    }
+    run
+}
+
+fn restored(w: &WasmWallet) -> WasmWallet {
+    WasmWallet::from_backup_hex(&w.get_backup_hex().unwrap(), "esmeralda").unwrap()
+}
+
+#[test]
+fn a_seeded_member_reproduces_its_round_one_package_exactly() {
+    let w = WasmWallet::new("esmeralda").unwrap();
+    let a = WasmDkg::from_seed(&w, 2, 3, 2, &def(1)).unwrap();
+    let b = WasmDkg::from_seed(&restored(&w), 2, 3, 2, &def(1)).unwrap();
+    assert_eq!(a.round1_package(), b.round1_package(), "same seed and definition: same commitments and the same proof");
+    // anything else in the derivation gives an unrelated package
+    let other_def = WasmDkg::from_seed(&w, 2, 3, 2, &def(2)).unwrap();
+    let other_slot = WasmDkg::from_seed(&w, 3, 3, 2, &def(1)).unwrap();
+    let other_m = WasmDkg::from_seed(&w, 2, 3, 3, &def(1)).unwrap();
+    let other_wallet = WasmDkg::from_seed(&WasmWallet::new("esmeralda").unwrap(), 2, 3, 2, &def(1)).unwrap();
+    for (what, d) in [("definition", &other_def), ("slot", &other_slot), ("threshold", &other_m), ("wallet", &other_wallet)] {
+        assert_ne!(a.round1_package(), d.round1_package(), "a different {what} must give a different contribution");
+    }
+    assert!(WasmDkg::from_seed(&w, 2, 3, 2, &tari_utilities::hex::to_hex(&[0u8; 32])).is_err(), "an all-zero definition hash");
+    assert!(WasmDkg::from_seed(&w, 2, 3, 2, "abcd").is_err(), "a short definition hash");
+    assert!(WasmDkg::from_seed(&w, 0, 3, 2, &def(1)).is_err(), "identifier 0");
+}
+
+#[test]
+fn a_seeded_share_is_rebuilt_from_the_seed_and_the_others_packages() {
+    for (m, n) in [(2usize, 3usize), (3, 5)] {
+        let wallets: Vec<WasmWallet> = (0..n).map(|_| WasmWallet::new("esmeralda").unwrap()).collect();
+        let mut run = start_seeded(&wallets, m, &def(9));
+        let mut results = vec![];
+        for me in 0..n {
+            let (r1, r2) = (others_r1(&run, me), json_map(&inbox(&run, me)));
+            results.push(run.dkgs[me].finish(&r1, &r2).unwrap());
+        }
+        assert!(results.windows(2).all(|p| p[0] == p[1]));
+        for lost in 0..n {
+            let original = run.dkgs[lost].export_share().unwrap();
+            // the browser and backup are gone: only the seed is left, plus what is on the board
+            let mut again = WasmDkg::from_seed(&restored(&wallets[lost]), (lost + 1) as u32, n as u32, m as u32, &def(9)).unwrap();
+            assert_eq!(again.round1_package(), run.r1[lost], "the rebuilt contribution matches the one on the board");
+            again.round2(&others_r1(&run, lost)).unwrap();
+            let public = again.finish(&others_r1(&run, lost), &json_map(&inbox(&run, lost))).unwrap();
+            assert_eq!(again.export_share().unwrap(), original, "the same share comes back");
+            assert_eq!(public, results[0], "and the same group key and public shares");
+        }
+    }
+}
+
+#[test]
+fn a_rebuilt_share_refuses_a_changed_package_and_names_the_sender() {
+    let wallets: Vec<WasmWallet> = (0..3).map(|_| WasmWallet::new("esmeralda").unwrap()).collect();
+    let run = start_seeded(&wallets, 2, &def(5));
+    let mut again = WasmDkg::from_seed(&restored(&wallets[0]), 1, 3, 2, &def(5)).unwrap();
+    again.round2(&others_r1(&run, 0)).unwrap();
+    // a board that swaps member 3's package for one meant for someone else
+    let mut to_me = inbox(&run, 0);
+    to_me[1].1 = run.r2[2][&2].clone();
+    let err = again.finish(&others_r1(&run, 0), &json_map(&to_me)).unwrap_err();
+    assert!(err.contains('3'), "the sender is named: {err}");
+}
+
+/// The attack the definition binding exists for: someone copies a real vault's id into a fake vault whose
+/// other members are theirs, so the victim sends them evaluations of its polynomial (enough of them to
+/// interpolate it). With the id alone in the derivation that polynomial would be the victim's real one.
+/// Bound to the whole definition, the fake vault gets an unrelated polynomial: its constant (whose public
+/// form is the first commitment) and every value it sends differ from the real ones.
+#[test]
+fn a_fake_vault_reusing_the_id_learns_nothing_about_the_real_contribution() {
+    let victim = WasmWallet::new("esmeralda").unwrap();
+    let honest: Vec<WasmWallet> = (0..2).map(|_| WasmWallet::new("esmeralda").unwrap()).collect();
+    let attackers: Vec<WasmWallet> = (0..2).map(|_| WasmWallet::new("esmeralda").unwrap()).collect();
+    let real = start_seeded(&[restored(&honest[0]), restored(&victim), restored(&honest[1])], 2, &def(7));
+    let fake = start_seeded(&[restored(&attackers[0]), restored(&victim), restored(&attackers[1])], 2, &def(8));
+    assert_ne!(first_commitment(&real.r1[1]), first_commitment(&fake.r1[1]), "the victim's contribution differs");
+    for slot in [1usize, 3] {
+        assert_ne!(real.r2[1][&slot], fake.r2[1][&slot], "the value sent to slot {slot} differs");
+    }
+    // the same definition again (a rerun of the real vault) is identical, so a rerun leaks nothing new either
+    let rerun = start_seeded(&[restored(&honest[0]), restored(&victim), restored(&honest[1])], 2, &def(7));
+    assert_eq!(rerun.r1, real.r1);
+}
+
+fn first_commitment(round1_hex: &str) -> Vec<u8> {
+    let pkg = frost::keys::dkg::round1::Package::deserialize(&hex_to_vec(round1_hex)).unwrap();
+    pkg.commitment().coefficients()[0].serialize().unwrap()
+}

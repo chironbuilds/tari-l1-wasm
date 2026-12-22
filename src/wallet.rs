@@ -1814,6 +1814,35 @@ impl WasmWallet {
         self.derive_vault_scalar(b"outruna-vault-signer-v1", vault_id_hex)
     }
 
+    pub(crate) fn network_for_dkg(&self) -> Network {
+        self.network
+    }
+
+    /// Seed material for one member's part of a seed-recoverable threshold key generation. Bound to a hash of
+    /// the vault's **whole** definition (id, network, m, n, ordered member addresses, flags), never to the
+    /// vault id alone: a fake vault that reused the id with other members would otherwise be sent evaluations
+    /// of this same polynomial and could rebuild it. Also bound to this member's identifier and m, n.
+    pub(crate) fn derive_vault_dkg_seed(&self, definition: &[u8; 32], identifier: u16, n: u16, m: u16) -> Result<[u8; 64], String> {
+        use tari_transaction_components::key_manager::SecretTransactionKeyManagerInterface;
+        use blake2::{digest::consts::U64, Blake2b, Digest};
+        if self.is_view_only() {
+            return Err("cannot derive a vault key".to_string());
+        }
+        let spend = self.key_manager.get_spend_key();
+        let secret = self.key_manager.get_private_key(&spend.key_id).map_err(|e| format!("spend key unavailable: {e}"))?;
+        let mut hasher = Blake2b::<U64>::new();
+        hasher.update(b"outruna-vault-dkg-seed-v1");
+        hasher.update([self.network.as_byte()]);
+        hasher.update(secret.as_bytes());
+        hasher.update(definition);
+        hasher.update(identifier.to_le_bytes());
+        hasher.update(n.to_le_bytes());
+        hasher.update(m.to_le_bytes());
+        let mut out = [0u8; 64];
+        out.copy_from_slice(&hasher.finalize());
+        Ok(out)
+    }
+
     fn derive_vault_scalar(&self, domain: &[u8], vault_id_hex: &str) -> Result<PrivateKey, String> {
         use tari_transaction_components::key_manager::SecretTransactionKeyManagerInterface;
         use blake2::{digest::consts::U64, Blake2b, Digest};
