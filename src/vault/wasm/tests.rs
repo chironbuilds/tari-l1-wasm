@@ -769,3 +769,14 @@ mod audit;
 mod threshold;
 #[path = "resume.rs"]
 mod resume;
+
+#[test]
+fn output_hash_is_the_hash_a_sweep_spends() {
+    let (policy, _) = enroll_policy(Network::get_current_or_user_setting_or_default());
+    let (json, _) = funded_input(&policy);
+    let input: TransactionOutput = serde_json::from_str(&json).unwrap();
+    let net = Network::get_current_or_user_setting_or_default().as_key_str();
+    assert_eq!(crate::wallet::vault_output_hash(net, &json).unwrap(), input.hash().to_hex());
+    assert!(crate::wallet::vault_output_hash(net, "{}").is_err());
+    assert!(crate::wallet::vault_output_hash("nonet", &json).is_err());
+}

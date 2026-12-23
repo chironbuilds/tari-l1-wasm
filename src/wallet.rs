@@ -1993,6 +1993,18 @@ pub fn vault_audit_open(policy_record: &str, audit_secret_hex: &str, output_json
     })
 }
 
+/// The output hash the chain knows a vault output by: what a base node returns as  and
+/// takes in , and what a sweep spends as its input hash. Lets a member check that a
+/// deposit is mined before a payment starts.
+#[wasm_bindgen(js_name = vaultOutputHash)]
+pub fn vault_output_hash(network: &str, output_json: &str) -> Result<String, String> {
+    let network = Network::from_str(network).map_err(|_| "invalid network".to_string())?;
+    set_current_network(network).map_err(|_| "invalid network".to_string())?;
+    let output: tari_transaction_components::transaction_components::TransactionOutput =
+        serde_json::from_str(output_json).map_err(|_| "invalid output".to_string())?;
+    Ok(output.hash().to_hex())
+}
+
 /// First step of an audit scan: reads an output from the three fields the chain scan returns
 /// (commitment, encrypted data, sender offset key, all hex). Returns the amount in micro-units as a
 /// string, or `null` if the output was not built for this audit secret. The caller must confirm
