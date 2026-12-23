@@ -2005,6 +2005,30 @@ pub fn vault_output_hash(network: &str, output_json: &str) -> Result<String, Str
     Ok(output.hash().to_hex())
 }
 
+/// Whether a deposit record can be spent by this vault: its output carries the vault's policy script, and the
+/// record's mask opens the output's commitment to exactly the record's value. Any member can write a deposit
+/// record, so a wallet counts, shows and keeps only the records that pass; anything else is junk or a forgery.
+#[wasm_bindgen(js_name = vaultDepositValid)]
+pub fn vault_deposit_valid(policy_record: &str, output_json: &str, mask_hex: &str, value_micro: u64) -> bool {
+    use tari_common_types::types::{CommitmentFactory, CompressedCommitment};
+    use tari_crypto::commitment::HomomorphicCommitmentFactory;
+    if value_micro == 0 || output_json.len() > 64 * 1024 || mask_hex.len() != 64 {
+        return false;
+    }
+    let Ok(policy) = crate::vault::wasm::parse_policy_record(policy_record) else {
+        return false;
+    };
+    let Ok(output) = serde_json::from_str::<tari_transaction_components::transaction_components::TransactionOutput>(output_json) else {
+        return false;
+    };
+    let Ok(mask) = PrivateKey::from_hex(mask_hex) else {
+        return false;
+    };
+    mask != PrivateKey::default()
+        && policy.matches_output(&output)
+        && CompressedCommitment::from_commitment(CommitmentFactory::default().commit_value(&mask, value_micro)) == output.commitment
+}
+
 /// First step of an audit scan: reads an output from the three fields the chain scan returns
 /// (commitment, encrypted data, sender offset key, all hex). Returns the amount in micro-units as a
 /// string, or `null` if the output was not built for this audit secret. The caller must confirm

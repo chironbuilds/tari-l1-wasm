@@ -780,3 +780,27 @@ fn output_hash_is_the_hash_a_sweep_spends() {
     assert!(crate::wallet::vault_output_hash(net, "{}").is_err());
     assert!(crate::wallet::vault_output_hash("nonet", &json).is_err());
 }
+
+#[test]
+fn a_deposit_record_counts_only_if_this_vault_can_spend_it() {
+    use audit::{deposit, world};
+    use crate::wallet::vault_deposit_valid as valid;
+    let w = world(2, 3);
+    let (output, mask) = deposit(&w.policy, 5_000_000);
+    let json = serde_json::to_string(&output).unwrap();
+    let mask = mask.to_hex();
+    assert!(valid(&w.record, &json, &mask, 5_000_000), "the real record");
+    assert!(!valid(&w.record, &json, &mask, 999_000_000), "a bigger value");
+    assert!(!valid(&w.record, &json, &mask, 4_999_999), "a smaller value");
+    assert!(!valid(&w.record, &json, &"11".repeat(32), 5_000_000), "another mask");
+    assert!(!valid(&w.record, &json, &"00".repeat(32), 0), "zero");
+    assert!(!valid(&w.record, &json, &"00".repeat(32), 5_000_000), "the zero mask");
+    assert!(!valid(&w.record, "{}", &mask, 5_000_000), "not an output");
+    assert!(!valid("{}", &json, &mask, 5_000_000), "not a policy");
+    // Another vault's output, with its own correct mask and value, is not this vault's deposit.
+    let other = world(2, 3);
+    let (theirs, their_mask) = deposit(&other.policy, 5_000_000);
+    let theirs = serde_json::to_string(&theirs).unwrap();
+    assert!(valid(&other.record, &theirs, &their_mask.to_hex(), 5_000_000));
+    assert!(!valid(&w.record, &theirs, &their_mask.to_hex(), 5_000_000), "another vault's output");
+}
